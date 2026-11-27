@@ -43,11 +43,23 @@ Material:
         m_Offset: {x: 0, y: 0}
     m_Ints: []
     m_Floats:
+    - _ChordWidth: 794
+    - _CurveRadius: 1000
+    - _CurvedCorrection: 1
+    - _DisplayHeight: 0
+    - _EyeOffsetX: 0
+    - _EyeOffsetY: 0
     - _FadeAmount: 0
     - _GuardBandPixels: 500
+    - _GuardBandPixelsY: 0
     - _PreviewMode: 0
-    - _ShiftPixels: -2.6481793
+    - _ShiftPixels: -2.775213
+    - _ViewingDistance: 1000
+    - _VirtualPlaneHeight: 0
+    - _VirtualPlaneWidth: 0
     m_Colors:
+    - _DisplayUVRect: {r: 0, g: 0, b: 1, a: 1}
     - _OutOfRangeColor: {r: 0, g: 0, b: 0, a: 1}
+    - _PlaneUVRect: {r: 0, g: 0, b: 1, a: 1}
   m_BuildTextureStacks: []
   m_AllowLocking: 1

@@ -52122,7 +52122,7 @@ MonoBehaviour:
   farPoleTarget: {fileID: 1505889213}
   netCenterTarget: {fileID: 1377683631}
   unityUnitToMm: 1000
-  displayPixelPitchMm: 0.1845236
+  displayPixelPitchMm: 0.23734
 --- !u!4 &1910387836
 Transform:
   m_ObjectHideFlags: 0
