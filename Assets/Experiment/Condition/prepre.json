@@ -1,13 +1,13 @@
 {
     "formatVersion": 1,
-    "savedAt": "2026-11-27 19:43:56",
+    "savedAt": "2026-11-30 15:14:19",
     "shiftPixels": 0.0,
-    "focalLength": 90.0,
-    "baseline": 502.353759765625,
+    "focalLength": 56.51163101196289,
+    "baseline": 65.0,
     "stereoCameraPosition": {
         "x": 0.0,
-        "y": 4.0028910636901859,
-        "z": -37.24814224243164
+        "y": 2.0,
+        "z": -18.0
     },
-    "stereoCameraRotationX": 1.9193816184997559
+    "stereoCameraRotationX": 0.0
 }
