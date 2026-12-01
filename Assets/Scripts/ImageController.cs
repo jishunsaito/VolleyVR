@@ -5,6 +5,82 @@ using UnityEngine.UI;
 public class ImageController : MonoBehaviour
 {
     // =========================================================
+    // Initial Stereo Parameters JSON
+    // =========================================================
+
+    [Header("Initial Stereo Parameters")]
+    [Tooltip("起動時に読み込む撮影条件JSON。未設定ならInspectorの値を使用します。")]
+    [SerializeField] private TextAsset initialParameterJson;
+
+    // Reads camera parameters only; shiftPixels in existing JSON is ignored.
+    [System.Serializable]
+    private class InitialParameterPreset
+    {
+        public int formatVersion;
+        public float focalLength;
+        public float baseline;
+        public Vector3 stereoCameraPosition;
+        public float stereoCameraRotationX;
+        // Optional: older presets do not contain yaw.
+        public float stereoCameraRotationY;
+    }
+
+    private void LoadInitialParameters()
+    {
+        if (initialParameterJson == null)
+            return;
+
+        try
+        {
+            // Preserve yaw if it is absent in an older preset.
+            // Required values use NaN sentinels to reject unrelated JSON.
+            var preset = new InitialParameterPreset
+            {
+                focalLength = float.NaN,
+                baseline = float.NaN,
+                stereoCameraPosition = new Vector3(float.NaN, float.NaN, float.NaN),
+                stereoCameraRotationX = float.NaN,
+                stereoCameraRotationY = stereoCameraRotationY
+            };
+            JsonUtility.FromJsonOverwrite(initialParameterJson.text, preset);
+
+            Vector3 pos = preset.stereoCameraPosition;
+            if (preset.formatVersion <= 0 ||
+                !IsFiniteParameter(preset.focalLength) || preset.focalLength <= 0f ||
+                !IsFiniteParameter(preset.baseline) || preset.baseline < 0f ||
+                !IsFiniteParameter(pos.x) || !IsFiniteParameter(pos.y) ||
+                !IsFiniteParameter(pos.z) ||
+                !IsFiniteParameter(preset.stereoCameraRotationX) ||
+                !IsFiniteParameter(preset.stereoCameraRotationY))
+            {
+                Debug.LogError("[ImageController] Invalid stereo parameter JSON: " +
+                    initialParameterJson.name, this);
+                return;
+            }
+
+            focalLength = preset.focalLength;
+            baseline = preset.baseline;
+            stereoCameraPosition = pos;
+            stereoCameraRotationX = preset.stereoCameraRotationX;
+            stereoCameraRotationY = preset.stereoCameraRotationY;
+
+            // Shift is managed independently of the initial camera JSON.
+
+            Debug.Log("[ImageController] Initial stereo parameters loaded: " +
+                initialParameterJson.name, this);
+        }
+        catch (System.Exception ex)
+        {
+            Debug.LogError("[ImageController] Initial parameter load failed: " + ex.Message, this);
+        }
+    }
+
+    private static bool IsFiniteParameter(float value)
+    {
+        return !float.IsNaN(value) && !float.IsInfinity(value);
+    }
+
+    // =========================================================
     // Materials
     // =========================================================
 
@@ -261,6 +337,8 @@ public class ImageController : MonoBehaviour
     private void Awake()
     {
         CacheOriginalCameraSettings();
+
+        LoadInitialParameters();
 
         ApplyStereoCameraTransform();
 

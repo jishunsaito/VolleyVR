@@ -1,20 +1,22 @@
 using System;
 using UnityEngine;
 using UnityEngine.InputSystem;
+using static Readme;
 
-/// <summary>Move the comparison sphere; always compensate apparent size.</summary>
+/// <summary>Manual playback; compensate apparent size only during playback.</summary>
 [DefaultExecutionOrder(-100)]
 public class SphereController : MonoBehaviour
 {
     [Header("Trajectory")]
     [SerializeField] private Transform startPoint;
     [SerializeField] private Transform endPoint;
-    [Min(0.001f)] [SerializeField] private float moveSpeed = 2f;
-    [SerializeField] private bool playOnStart = false;
+    [Min(0.001f)][SerializeField] private float moveSpeed = 2f;
     [Header("Size compensation")]
     [SerializeField] private Transform stereoCamera;
+    [Tooltip("Optional fixed reference for apparent size across stimuli. Leave empty to use StartPoint depth for each playback.")]
+    [SerializeField] private Transform sizeReferenceSphere;
     [Header("Endpoint fade")]
-    [Min(0f)] [SerializeField] private float fadeDuration = 0.10f;
+    [Min(0f)][SerializeField] private float fadeDuration = 0.10f;
     [SerializeField] private Renderer[] fadeRenderers;
 
     public event Action PlaybackStarted;
@@ -34,7 +36,7 @@ public class SphereController : MonoBehaviour
     public Vector3 SizeReferenceScale { get; private set; }
     public bool IsReady => startPoint != null && endPoint != null && startPoint != endPoint &&
         !startPoint.IsChildOf(transform) && !endPoint.IsChildOf(transform) && stereoCamera != null &&
-        SizeReferenceDepth > 0f && moveSpeed > 0f &&
+        CameraDepth(sizeReferenceSphere != null ? sizeReferenceSphere.position : startPoint.position) > 0f && moveSpeed > 0f &&
         CameraDepth(startPoint.position) > 0f && CameraDepth(endPoint.position) > 0f &&
         Vector3.Distance(startPoint.position, endPoint.position) > 0.000001f;
 
@@ -51,28 +53,22 @@ public class SphereController : MonoBehaviour
     private bool[] initialRendererEnabled;
     private float moveStartedAt;
     private float fadeStartedAt;
-    private bool pendingAutoPlay;
+    private bool scaleCompensationActive;
 
     private void Awake()
     {
-        SizeReferenceScale = transform.localScale;
-        // A single calibration for all stimuli: never recalculate on replay/load.
-        SizeReferenceDepth = stereoCamera != null ? CameraDepth(transform.position) : 0f;
-        if (SizeReferenceDepth <= 0f && startPoint != null && stereoCamera != null)
-            SizeReferenceDepth = CameraDepth(startPoint.position);
         if (fadeRenderers == null || fadeRenderers.Length == 0)
             fadeRenderers = GetComponentsInChildren<Renderer>(true);
         CacheFadeMaterials();
         ResetSphere();
-        pendingAutoPlay = playOnStart;
+        CaptureSizeReference();
     }
 
     private void Update()
     {
-        // Delay autoplay until all other components have completed Start().
-        if (pendingAutoPlay || (Keyboard.current != null && Keyboard.current.pKey.wasPressedThisFrame))
+        // Playback is explicitly requested by P or an external Play/Restart call.
+        if (Keyboard.current != null && Keyboard.current.pKey.wasPressedThisFrame)
         {
-            pendingAutoPlay = false;
             Restart();
             return;
         }
@@ -102,7 +98,25 @@ public class SphereController : MonoBehaviour
         }
     }
 
-    private void LateUpdate() => ApplyApparentSize();
+    private void LateUpdate()
+    {
+        if (IsMoving || IsFading) ApplyApparentSize();
+    }
+
+    private void CaptureSizeReference()
+    {
+        // Capture the Inspector scale only while it is not compensated.
+        SizeReferenceScale = transform.localScale;
+        Transform reference = sizeReferenceSphere != null ? sizeReferenceSphere : startPoint;
+        SizeReferenceDepth = reference != null ? CameraDepth(reference.position) : 0f;
+    }
+
+    private void RestoreUncompensatedScale()
+    {
+        if (!scaleCompensationActive) return;
+        transform.localScale = SizeReferenceScale;
+        scaleCompensationActive = false;
+    }
 
     public float CameraDepth(Vector3 worldPosition)
     {
@@ -111,7 +125,7 @@ public class SphereController : MonoBehaviour
 
     private void ApplyApparentSize()
     {
-        if (stereoCamera == null || SizeReferenceDepth <= 0f) return;
+        if (!scaleCompensationActive || stereoCamera == null || SizeReferenceDepth <= 0f) return;
         float depth = CameraDepth(transform.position);
         if (depth > 0f) transform.localScale = SizeReferenceScale * (depth / SizeReferenceDepth);
     }
@@ -125,7 +139,6 @@ public class SphereController : MonoBehaviour
             throw new InvalidOperationException("Assign separate StartPoint and EndPoint markers.");
         if (speed <= 0f || fadeSeconds < 0f) throw new ArgumentOutOfRangeException("speed/fadeSeconds");
         Stop();
-        pendingAutoPlay = false;
         startPoint.position = start;
         endPoint.position = end;
         moveSpeed = speed;
@@ -142,10 +155,12 @@ public class SphereController : MonoBehaviour
     public void Play() => Restart();
     public void Restart()
     {
-        pendingAutoPlay = false;
         if (!IsReady) { Debug.LogError("SphereController: invalid trajectory, camera or calibration.", this); return; }
         ResetSphere();
+        CaptureSizeReference();
+        scaleCompensationActive = true;
         IsMoving = true;
+        ApplyApparentSize();
         moveStartedAt = Time.time;
         PlaybackStarted?.Invoke();
     }
@@ -155,7 +170,7 @@ public class SphereController : MonoBehaviour
         bool active = IsMoving || IsFading;
         IsMoving = false;
         IsFading = false;
-        pendingAutoPlay = false;
+        RestoreUncompensatedScale();
         if (active) PlaybackCancelled?.Invoke();
     }
 
@@ -166,7 +181,7 @@ public class SphereController : MonoBehaviour
         ActualFadeSeconds = 0f;
         if (startPoint != null) transform.position = startPoint.position;
         RestoreAppearance();
-        ApplyApparentSize();
+        CaptureSizeReference();
     }
 
     private void FinishPlayback()
@@ -176,6 +191,7 @@ public class SphereController : MonoBehaviour
         SetOpacity(0f);
         // Do not deactivate the GameObject: P-key replay must still work.
         foreach (Renderer r in fadeRenderers) if (r != null) r.enabled = false;
+        RestoreUncompensatedScale();
         PlaybackFinished?.Invoke();
     }
 
@@ -202,8 +218,15 @@ public class SphereController : MonoBehaviour
                 var working = new MaterialPropertyBlock();
                 r.GetPropertyBlock(original, i);
                 r.GetPropertyBlock(working, i);
-                slots.Add(new FadeSlot { renderer = r, index = i, colorId = id,
-                    originalColor = m.GetColor(id), originalBlock = original, workingBlock = working });
+                slots.Add(new FadeSlot
+                {
+                    renderer = r,
+                    index = i,
+                    colorId = id,
+                    originalColor = m.GetColor(id),
+                    originalBlock = original,
+                    workingBlock = working
+                });
                 // An alpha-capable transparent shader/material must already be configured.
                 if (m.renderQueue < 3000)
                     Debug.LogWarning("Set material Surface Type / Rendering Mode to Transparent or Fade: " + m.name, this);
