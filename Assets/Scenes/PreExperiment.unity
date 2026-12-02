@@ -49693,6 +49693,9 @@ MonoBehaviour:
   - {fileID: 4900000, guid: 6953f80f011dfc24691e34b7df3162b1, type: 3}
   - {fileID: 4900000, guid: d1797a5542070dc45821eea3cae7c10d, type: 3}
   repeatCount: 1
+  resultDirectoryPath: 
+  resultDirectory: {fileID: 102900000, guid: bd30149a32b66114d8736730502a5723, type: 3}
+  packedResultDirectoryPath: C:\Users\tklab\Desktop\VolleyVR\Assets\PreExperiment\Results
   fadeInDuration: 0.2
   preMotionDelay: 0.5
   postMotionDelay: 0.2
