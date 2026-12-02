@@ -556,6 +556,166 @@ public class BallDisparityCalculator : MonoBehaviour
 
 
     // =========================================================
+    // Balanced ZDP (Near / Far Pole angular symmetry)
+    // =========================================================
+
+    public struct BalancedZdpResult
+    {
+        public double requiredShiftPixels;
+        public double additionalShiftPixels;
+        public double cameraDepthMeters;
+        public Vector3 worldPosition;
+        public double nearAngleDeg;
+        public double farAngleDeg;
+    }
+
+    private static bool IsFinite(double value)
+    {
+        return !double.IsNaN(value) && !double.IsInfinity(value);
+    }
+
+    // Existing centered display geometry, evaluated in double precision.
+    // Only use the non-divergent vergence branch for the balance search.
+    private double BalancedAngleDeg(double disparityPixels)
+    {
+        double halfVergence = System.Math.Atan(
+            (IpdMm + disparityPixels * displayPixelPitchMm) /
+            (2.0 * ViewingDistanceMm));
+        double halfZeroVergence = System.Math.Atan(
+            IpdMm / (2.0 * ViewingDistanceMm));
+        return 2.0 * (halfVergence - halfZeroVergence) *
+            (180.0 / System.Math.PI);
+    }
+
+    private bool balancedCacheValid;
+    private BalancedZdpResult balancedCache;
+    private double cachedDn, cachedDf, cachedZn, cachedZf;
+    private float cachedPitch, cachedUnit;
+    private Vector3 cachedNearPosition, cachedFarPosition;
+
+    public bool TryGetBalancedZdp(
+        out BalancedZdpResult result,
+        out string statusMessage)
+    {
+        result = default;
+
+        if (imageController == null || stereoCameraRoot == null ||
+            referenceCamera == null)
+        {
+            statusMessage = "Camera references not assigned";
+            return false;
+        }
+
+        // Re-evaluate the poles with current camera parameters. No shift is applied.
+        TargetDisparityResult near = CalculateTargetDisparity(
+            nearPoleTarget, out string nearStatus);
+        TargetDisparityResult far = CalculateTargetDisparity(
+            farPoleTarget, out string farStatus);
+
+        if (!near.isValid || !far.isValid)
+        {
+            statusMessage = $"Near: {nearStatus} / Far: {farStatus}";
+            return false;
+        }
+
+        double dn = near.disparityPixels;
+        double df = far.disparityPixels;
+        double zn = near.depthMeters;
+        double zf = far.depthMeters;
+
+        if (!IsFinite(dn) || !IsFinite(df) || !IsFinite(zn) ||
+            !IsFinite(zf) || !IsFinite(displayPixelPitchMm) ||
+            displayPixelPitchMm <= 0f || !IsFinite(unityUnitToMm) ||
+            unityUnitToMm <= 0f || !IsFinite(imageController.shiftPixels) ||
+            !IsFinite(ViewingDistanceMm) || ViewingDistanceMm <= 0f ||
+            !IsFinite(IpdMm) || IpdMm <= 0f)
+        {
+            statusMessage = "Invalid disparity or display geometry";
+            return false;
+        }
+
+        // Zero baseline or identical pole depths cannot define a unique
+        // intersection of the ZDP with the line between the poles.
+        if (df <= 0.0 || dn <= df || zn <= 0.0 || zf <= zn)
+        {
+            statusMessage = "Need positive baseline and Near depth < Far depth";
+            return false;
+        }
+
+        // A changing DHIT shift does not change the optimal balanced ZDP.
+        // Keep exact geometry comparisons to avoid hiding small changes.
+        if (balancedCacheValid && cachedDn.Equals(dn) && cachedDf.Equals(df) &&
+            cachedZn.Equals(zn) && cachedZf.Equals(zf) &&
+            cachedPitch.Equals(displayPixelPitchMm) && cachedUnit.Equals(unityUnitToMm) &&
+            cachedNearPosition.Equals(near.worldPosition) &&
+            cachedFarPosition.Equals(far.worldPosition))
+        {
+            result = balancedCache;
+            result.additionalShiftPixels = result.requiredShiftPixels - imageController.shiftPixels;
+            statusMessage = "OK";
+            return true;
+        }
+
+        // Required absolute shift per eye (not the binocular difference).
+        // At lo, Far is at ZDP; at hi, Near is at ZDP or Far is at infinity.
+        double lo = df * 0.5;
+        double hi = System.Math.Min(dn * 0.5,
+            (df + IpdMm / (double)displayPixelPitchMm) * 0.5);
+
+        double hiResidual = BalancedAngleDeg(dn - 2.0 * hi) +
+            BalancedAngleDeg(df - 2.0 * hi);
+        if (hiResidual > 1e-10)
+        {
+            statusMessage = "No balanced solution without divergent vergence";
+            return false;
+        }
+
+        // Solve theta(near - 2s) + theta(far - 2s) = 0.
+        for (int i = 0; i < 48; i++)
+        {
+            double mid = (lo + hi) * 0.5;
+            double residual = BalancedAngleDeg(dn - 2.0 * mid) +
+                BalancedAngleDeg(df - 2.0 * mid);
+            if (residual > 0.0)
+                lo = mid;
+            else
+                hi = mid;
+        }
+
+        double shift = (lo + hi) * 0.5;
+        // d = f_px * B / Z; ZDP occurs where d = 2s.
+        // Intersect that camera-depth plane with the near-to-far pole line.
+        double depth = zn * dn / (2.0 * shift);
+        double t = (depth - zn) / (zf - zn);
+        if (!IsFinite(depth) || !IsFinite(t) || t < -1e-5 || t > 1.00001)
+        {
+            statusMessage = "Cannot locate ZDP on the pole line";
+            return false;
+        }
+
+        result.requiredShiftPixels = shift;
+        result.additionalShiftPixels = shift - imageController.shiftPixels;
+        result.cameraDepthMeters = depth * unityUnitToMm / 1000.0;
+        result.worldPosition = Vector3.Lerp(near.worldPosition,
+            far.worldPosition, (float)t);
+        result.nearAngleDeg = BalancedAngleDeg(dn - 2.0 * shift);
+        result.farAngleDeg = BalancedAngleDeg(df - 2.0 * shift);
+
+        balancedCache = result;
+        cachedDn = dn;
+        cachedDf = df;
+        cachedZn = zn;
+        cachedZf = zf;
+        cachedPitch = displayPixelPitchMm;
+        cachedUnit = unityUnitToMm;
+        cachedNearPosition = near.worldPosition;
+        cachedFarPosition = far.worldPosition;
+        balancedCacheValid = true;
+        statusMessage = "OK";
+        return true;
+    }
+
+    // =========================================================
     // Pixel Disparity -> Disparity Angle
     // =========================================================
 

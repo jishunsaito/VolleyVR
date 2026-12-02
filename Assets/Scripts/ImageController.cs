@@ -355,10 +355,36 @@ public class ImageController : MonoBehaviour
 
         ValidateMaterials();
 
+        InvalidateAppliedParameters();
         ApplyAllParameters();
 
         ResetFade();
     }
+
+    // Last applied values: exact comparisons preserve subpixel shift precision.
+    private bool shiftApplied, fadeApplied, baselineApplied, focalApplied, poseApplied;
+    private float appliedShift, appliedFade, appliedBaseline, appliedFocal;
+    private int appliedGuardBand, appliedFocalGuardBand;
+    private Vector3 appliedPosition;
+    private float appliedPitch, appliedYaw;
+
+    private void InvalidateAppliedParameters()
+    {
+        shiftApplied = fadeApplied = baselineApplied = focalApplied = poseApplied = false;
+    }
+
+    private void OnEnable()
+    {
+        InvalidateAppliedParameters();
+    }
+
+#if UNITY_EDITOR
+    private void OnValidate()
+    {
+        // Inspector changes (including reference changes) are applied next Update.
+        InvalidateAppliedParameters();
+    }
+#endif
 
     private void Update()
     {
@@ -531,6 +557,10 @@ public class ImageController : MonoBehaviour
 
     private void ApplyFade()
     {
+        if (fadeApplied && appliedFade.Equals(fadeAmount)) return;
+        fadeApplied = true;
+        appliedFade = fadeAmount;
+
         ApplyFadeToMaterial(
             leftMaterial
         );
@@ -892,46 +922,25 @@ public class ImageController : MonoBehaviour
 
     private void ApplyImageShift()
     {
-        ApplyShiftToMaterial(
-            leftMaterial,
-            shiftPixels
-        );
+        bool shiftChanged = !shiftApplied || !appliedShift.Equals(shiftPixels);
+        bool guardChanged = !shiftApplied || appliedGuardBand != guardBandPixels;
+        if (!shiftChanged && !guardChanged) return;
 
-        ApplyShiftToMaterial(
-            rightMaterial,
-            -shiftPixels
-        );
+        ApplyShiftToMaterial(leftMaterial, shiftPixels, shiftChanged, guardChanged);
+        ApplyShiftToMaterial(rightMaterial, -shiftPixels, shiftChanged, guardChanged);
+        ApplyShiftToMaterial(leftPreviewMaterial, shiftPixels, shiftChanged, guardChanged);
+        ApplyShiftToMaterial(rightPreviewMaterial, -shiftPixels, shiftChanged, guardChanged);
 
-        ApplyShiftToMaterial(
-            leftPreviewMaterial,
-            shiftPixels
-        );
-
-        ApplyShiftToMaterial(
-            rightPreviewMaterial,
-            -shiftPixels
-        );
+        appliedShift = shiftPixels;
+        appliedGuardBand = guardBandPixels;
+        shiftApplied = true;
     }
 
-    private void ApplyShiftToMaterial(
-        Material material,
-        float shift
-    )
+    private void ApplyShiftToMaterial(Material material, float shift, bool shiftChanged, bool guardChanged)
     {
-        if (material == null)
-        {
-            return;
-        }
-
-        material.SetFloat(
-            ShiftPixelsProperty,
-            shift
-        );
-
-        material.SetInt(
-            GuardBandPixelsProperty,
-            guardBandPixels
-        );
+        if (material == null) return;
+        if (shiftChanged) material.SetFloat(ShiftPixelsProperty, shift);
+        if (guardChanged) material.SetInt(GuardBandPixelsProperty, guardBandPixels);
     }
 
 
@@ -946,6 +955,10 @@ public class ImageController : MonoBehaviour
         {
             return;
         }
+
+        if (baselineApplied && appliedBaseline.Equals(baseline)) return;
+        baselineApplied = true;
+        appliedBaseline = baseline;
 
         float halfBaseline =
             baseline *
@@ -986,6 +999,12 @@ public class ImageController : MonoBehaviour
 
     private void ApplyFocalLength()
     {
+        if (focalApplied && appliedFocal.Equals(focalLength) &&
+            appliedFocalGuardBand == guardBandPixels) return;
+        focalApplied = true;
+        appliedFocal = focalLength;
+        appliedFocalGuardBand = guardBandPixels;
+
         if (leftCamera != null)
         {
             leftCamera.usePhysicalProperties =
@@ -1018,6 +1037,15 @@ public class ImageController : MonoBehaviour
         {
             return;
         }
+
+        if (poseApplied && appliedPosition.Equals(stereoCameraPosition) &&
+            appliedPitch.Equals(stereoCameraRotationX) &&
+            appliedYaw.Equals(stereoCameraRotationY)) return;
+
+        poseApplied = true;
+        appliedPosition = stereoCameraPosition;
+        appliedPitch = stereoCameraRotationX;
+        appliedYaw = stereoCameraRotationY;
 
         stereoCameraRoot.localPosition =
             stereoCameraPosition;
@@ -1227,6 +1255,7 @@ public class ImageController : MonoBehaviour
             stereoCameraRoot.localPosition;
 
         LookAtOrbitCenter();
+        poseApplied = false;
 
         orbitInitialized =
             true;

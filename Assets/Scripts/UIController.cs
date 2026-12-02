@@ -103,6 +103,16 @@ public class UIController : MonoBehaviour
     [SerializeField]
     private TMP_Text outputText;
 
+    [Tooltip("実験者用Output Textの定期更新間隔 [秒]。刺激・DHITの更新頻度には影響しません。")]
+    [SerializeField, Min(0.02f)]
+    private float outputRefreshInterval = 0.1f;
+    private float nextOutputRefreshTime;
+
+    // Instantaneous FPS (no averaging)
+    private float currentFps = 0f;
+    private float currentFrameTimeMs = 0f;
+    private string cachedOutputBody = string.Empty;
+
 
     // =========================================================
     // Shift
@@ -334,13 +344,37 @@ public class UIController : MonoBehaviour
 
     private void Update()
     {
-        if (imageController == null)
+        float dt = Time.unscaledDeltaTime;
+        currentFps = dt > 0f ? 1f / dt : 0f;
+        currentFrameTimeMs = dt * 1000f;
+
+        if (imageController == null || outputText == null ||
+            !outputText.isActiveAndEnabled) return;
+
+        float now = Time.unscaledTime;
+        if (now >= nextOutputRefreshTime)
         {
-            return;
+            nextOutputRefreshTime = now + Mathf.Max(0.02f, outputRefreshInterval);
+            UpdateOutputText();
         }
+        else
+        {
+            // FPS only: reuse the cached camera/disparity information.
+            RefreshPerformanceText();
+        }
+    }
 
+    private void RefreshPerformanceText()
+    {
+        if (outputText == null) return;
 
-        UpdateOutputText();
+        string text =
+            "<b>Performance</b>\n" +
+            $"FPS : {currentFps:F1}\n" +
+            $"Frame Time : {currentFrameTimeMs:F2} ms\n\n" +
+            cachedOutputBody;
+
+        if (outputText.text != text) outputText.text = text;
     }
 
 
@@ -1907,7 +1941,7 @@ public class UIController : MonoBehaviour
 
     private void UpdateOutputText()
     {
-        if (outputText == null ||
+        if (outputText == null || !outputText.isActiveAndEnabled ||
             imageController == null)
         {
             return;
@@ -1995,8 +2029,10 @@ public class UIController : MonoBehaviour
                 "Calculator : Not Assigned";
 
 
-            outputText.text =
-                text;
+            cachedOutputBody = text;
+
+
+            RefreshPerformanceText();
 
 
             return;
@@ -2151,7 +2187,31 @@ public class UIController : MonoBehaviour
         }
 
 
-        outputText.text =
-            text;
+        // =====================================================
+        // Balanced ZDP (Near / Far angular symmetry)
+        // =====================================================
+
+        text += "\n\n<b>Balanced ZDP</b>\n";
+
+        if (disparityCalculator.TryGetBalancedZdp(
+            out BallDisparityCalculator.BalancedZdpResult zdp,
+            out string zdpStatus))
+        {
+            text +=
+                $"Required Shift : {zdp.requiredShiftPixels:F3} px\n" +
+                $"Additional Shift : {zdp.additionalShiftPixels:+0.000;-0.000;0.000} px\n\n" +
+                $"World Z : {zdp.worldPosition.z:F3} (Unity units)\n" +
+                $"Camera Depth Z : {zdp.cameraDepthMeters:F3} m\n\n" +
+                $"Near Pole Angle : {zdp.nearAngleDeg:+0.000;-0.000;0.000}°\n" +
+                $"Far Pole Angle : {zdp.farAngleDeg:+0.000;-0.000;0.000}°";
+        }
+        else
+        {
+            text += zdpStatus;
+        }
+
+        cachedOutputBody = text;
+
+        RefreshPerformanceText();
     }
 }
