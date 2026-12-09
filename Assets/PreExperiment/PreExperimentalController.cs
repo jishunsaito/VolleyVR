@@ -71,17 +71,12 @@ public class PreExperimentalController : MonoBehaviour
     public bool IsResting { get; private set; }
     public string ResultPath { get; private set; }
 
-    [Serializable]
-    private class StimulusData
-    {
-        public Vector3 startPosition;
-        public Vector3 endPosition;
-    }
-
     private class Trial
     {
         public string fileName;
-        public StimulusData data;
+        public StimulusController.ResolvedStimulus data;
+        public double? legacyOffsetCm;
+        public string CorrectAnswer => (data.targetStaticDisparityDeg ?? legacyOffsetCm ?? 0.0) > 0 ? "Near" : "Far";
         public bool dynamicCondition;
         public int repeat;
         public int block; // 1: away/static, 2: away/dynamic, 3: approach/static, 4: approach/dynamic
@@ -231,6 +226,9 @@ public class PreExperimentalController : MonoBehaviour
             RefreshPackedStimulusJsonsEditor();
             RefreshResultDirectoryEditor();
 #endif
+            // Capture Static shift before resolving any angular endpoints; never use live Dynamic shift.
+            initialDynamic = dhitController.IsDynamic;
+            baseShift = initialDynamic ? dhitController.BaseShiftPixels : imageController.ShiftPixels;
             List<Trial> trials = CreateTrials();
             rows.Clear();
             DateTime now = DateTime.Now;
@@ -239,8 +237,6 @@ public class PreExperimentalController : MonoBehaviour
             // Check the destination before showing the first trial.
             XlsxWriter.Write(ResultPath, ResultHeaders, rows);
 
-            initialDynamic = dhitController.IsDynamic;
-            baseShift = initialDynamic ? dhitController.BaseShiftPixels : imageController.ShiftPixels;
             sessionMoveSpeed = sphereController.MoveSpeed;
             sessionRepeats = repeatCount;
             SetFinishVisible(false);
@@ -309,31 +305,36 @@ public class PreExperimentalController : MonoBehaviour
         {
             string fileName = asset.name + ".json";
             if (!names.Add(fileName)) throw new InvalidDataException("Duplicate stimulus filename: " + fileName);
-            var nan = new Vector3(float.NaN, float.NaN, float.NaN);
-            var data = new StimulusData { startPosition = nan, endPosition = nan };
-            try { JsonUtility.FromJsonOverwrite(asset.text, data); }
-            catch (Exception e) { throw new InvalidDataException("Invalid JSON: " + fileName, e); }
-            if (!ValidVector(data.startPosition) || !ValidVector(data.endPosition) ||
-                Vector3.Distance(data.startPosition, data.endPosition) <= 0.000001f ||
-                sphereController.CameraDepth(data.startPosition) <= 0f || sphereController.CameraDepth(data.endPosition) <= 0f)
-                throw new InvalidDataException("Invalid stimulus positions: " + fileName);
-            bool away = fileName.StartsWith("Near_To_Far_", StringComparison.OrdinalIgnoreCase);
-            bool approach = fileName.StartsWith("Far_To_Near_", StringComparison.OrdinalIgnoreCase);
+            StimulusController.ResolvedStimulus data;
+            try { data = StimulusController.ResolveJson(asset.text, sphereController, baseShift); }
+            catch (Exception e) { throw new InvalidDataException("Invalid stimulus " + fileName + ": " + e.Message, e); }
+            bool angular = data.targetStaticDisparityDeg.HasValue;
+            bool away = angular ? data.direction == "Near_To_Far" : fileName.StartsWith("Near_To_Far_", StringComparison.OrdinalIgnoreCase);
+            bool approach = angular ? data.direction == "Far_To_Near" : fileName.StartsWith("Far_To_Near_", StringComparison.OrdinalIgnoreCase);
             if (!away && !approach)
-                throw new InvalidDataException("Expected Near_To_Far_ or Far_To_Near_ filename: " + fileName);
+                throw new InvalidDataException("Expected Near_To_Far or Far_To_Near: " + fileName);
             float startDepth = sphereController.CameraDepth(data.startPosition);
             float endDepth = sphereController.CameraDepth(data.endPosition);
             if ((away && endDepth <= startDepth) || (approach && endDepth >= startDepth))
-                throw new InvalidDataException("Filename and camera-space motion direction disagree: " + fileName);
-
-            if (!TryGetOffset(fileName, out _))
-                throw new InvalidDataException("Expected signed nonzero offset, e.g. Near_To_Far_+20cm.json: " + fileName);
+                throw new InvalidDataException("Motion direction and camera-space depths disagree: " + fileName);
+            double? legacyOffsetCm = null;
+            if (angular)
+            {
+                if (data.targetStaticDisparityDeg.Value == 0)
+                    throw new InvalidDataException("Zero Static disparity has no correct Near/Far answer: " + fileName);
+            }
+            else
+            {
+                if (!TryGetOffset(fileName, out double cm))
+                    throw new InvalidDataException("Expected signed nonzero offset for legacy JSON: " + fileName);
+                legacyOffsetCm = cm;
+            }
             int firstBlock = away ? 0 : 2;
             for (int rep = 1; rep <= repeatCount; rep++)
             {
-                blocks[firstBlock].Add(new Trial { fileName = fileName, data = data,
+                blocks[firstBlock].Add(new Trial { fileName = fileName, data = data, legacyOffsetCm = legacyOffsetCm,
                     dynamicCondition = false, repeat = rep, block = firstBlock + 1 });
-                blocks[firstBlock + 1].Add(new Trial { fileName = fileName, data = data,
+                blocks[firstBlock + 1].Add(new Trial { fileName = fileName, data = data, legacyOffsetCm = legacyOffsetCm,
                     dynamicCondition = true, repeat = rep, block = firstBlock + 2 });
             }
         }
@@ -445,11 +446,11 @@ public class PreExperimentalController : MonoBehaviour
             AddResult(i + 1, trials.Count, trial, answer, device, reactionTime, initialShift);
             // Replace the XLSX after every response. Stop on I/O failure rather than silently lose data.
             XlsxWriter.Write(ResultPath, ResultHeaders, rows);
-            TryGetOffset(trial.fileName, out double offsetCm);
-            string correctAnswer = offsetCm > 0 ? "Near" : "Far";
+            string correctAnswer = trial.CorrectAnswer;
             lastAnswerText = $"<b>Last Response - Trial {i + 1}</b>\n" +
                 $"Block : {trial.block}\n" +
                 $"Stimulus : {trial.fileName}\n" +
+                (trial.data.targetStaticDisparityDeg.HasValue ? $"Target Static Angle : {trial.data.targetStaticDisparityDeg.Value:F6} deg\n" : "") +
                 $"Answer : {answer}\n" +
                 $"Correct Answer : {correctAnswer}\n" +
                 $"Result : {(answer == correctAnswer ? "Correct" : "Incorrect")}\n" +
@@ -675,7 +676,10 @@ public class PreExperimentalController : MonoBehaviour
         "Trial", "Block", "MotionDirection", "StimulusJSON", "HIT", "Repeat", "SignedOffset_cm", "Answer", "NearResponse", "Correct",
         "InputDevice", "ResponseTime_s", "StartX_m", "StartY_m", "StartZ_m", "EndX_m", "EndY_m", "EndZ_m",
         "Speed_m_s", "MovementTime_s", "InitialShift_px", "EndpointShift_px", "FadeIn_s", "PreMotionDelay_s",
-        "PostMotionDelay_s", "FadeOut_s", "AnsweredAt"
+        "PostMotionDelay_s", "FadeOut_s", "AnsweredAt",
+        "TargetStaticAbsoluteDisparity_deg", "CalculatedStaticRelativeDisparity_deg", "EndpointRelativeDisparity_deg",
+        "RelativeDisparity_px", "EndpointReferenceDisparity_deg", "EndpointComparisonDisparity_deg", "BaseShift_px",
+        "StaticReferenceDisparity_deg", "StaticComparisonDisparity_deg"
     };
 
     private static bool TryGetOffset(string fileName, out double cm)
@@ -688,12 +692,30 @@ public class PreExperimentalController : MonoBehaviour
 
     private void AddResult(int trialNumber, int total, Trial trial, string answer, string device, float rt, float initialShift)
     {
-        // Existing naming convention: positive offset = Near, negative = Far.
-        object offset = null, correct = null;
-        if (TryGetOffset(trial.fileName, out double cm))
+        object offset = trial.legacyOffsetCm.HasValue ? (object)trial.legacyOffsetCm.Value : null;
+        int correct = answer == trial.CorrectAnswer ? 1 : 0;
+        double? staticRelative = null, endpointRelative = null, relativePx = null, refAngle = null, compAngle = null;
+        double? staticReference = null, staticComparison = null;
+        var calc = sphereController.DisparityCalculator;
+        if (calc != null && trial.data.referenceRawPx.HasValue && trial.data.endpointRawPx.HasValue)
         {
-            offset = cm;
-            if (cm != 0) correct = (answer == (cm > 0 ? "Near" : "Far")) ? 1 : 0;
+            double refRaw = trial.data.referenceRawPx.Value, endRaw = trial.data.endpointRawPx.Value;
+            relativePx = endRaw - refRaw;
+            // Do not discard a participant response if endpoint vergence is outside the model domain.
+            try
+            {
+                staticReference = calc.AngularDisparityDeg(refRaw, baseShift);
+                staticComparison = calc.AngularDisparityDeg(endRaw, baseShift);
+                staticRelative = staticComparison.Value - staticReference.Value;
+            }
+            catch (Exception ex) { Debug.LogWarning("Static angular logging: " + ex.Message, this); }
+            try
+            {
+                refAngle = calc.AngularDisparityDeg(refRaw, endpointShift);
+                compAngle = calc.AngularDisparityDeg(endRaw, endpointShift);
+                endpointRelative = compAngle.Value - refAngle.Value;
+            }
+            catch (Exception ex) { Debug.LogWarning("Endpoint angular logging: " + ex.Message, this); }
         }
         Vector3 s = trial.data.startPosition, e = trial.data.endPosition;
         rows.Add(new object[] { participantId, age, gender, sessionDate, seed, sessionRepeats, total,
@@ -701,7 +723,8 @@ public class PreExperimentalController : MonoBehaviour
             answer, answer == "Near" ? 1 : 0, correct, device, rt,
             s.x, s.y, s.z, e.x, e.y, e.z, sessionMoveSpeed, sphereController.ActualMovementSeconds,
             initialShift, endpointShift, fadeInDuration, preMotionDelay, postMotionDelay, fadeOutDuration,
-            DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff zzz", Invariant) });
+            DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff zzz", Invariant),
+            trial.data.targetStaticDisparityDeg, staticRelative, endpointRelative, relativePx, refAngle, compAngle, baseShift, staticReference, staticComparison });
     }
 
 #if UNITY_EDITOR

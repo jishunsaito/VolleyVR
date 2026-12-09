@@ -16,6 +16,65 @@ public class SphereController : MonoBehaviour
     [Tooltip("Assign the stationary reference sphere for a common apparent size across trials.")]
     [SerializeField] private Transform sizeReferenceSphere;
 
+    [Header("Angular Stimulus Settings (world coordinates)")]
+    [SerializeField] private BallDisparityCalculator disparityCalculator;
+    [SerializeField] private float comparisonX = -0.5f;
+    [SerializeField] private float comparisonY = 2f;
+    [SerializeField] private float nearStartZ = -4.5f;
+    [SerializeField] private float farStartZ = 4.5f;
+
+    private const float MinimumReferenceZeroToleranceDeg = 0.0005f;
+    [Tooltip("Static reference zero tolerance [deg]. Minimum 0.0005 deg; larger errors produce a warning. Near/Far sign validation remains active.")]
+    [SerializeField, Min(MinimumReferenceZeroToleranceDeg)]
+    private float referenceZeroToleranceDeg = MinimumReferenceZeroToleranceDeg;
+
+    public BallDisparityCalculator DisparityCalculator => disparityCalculator;
+    public Transform ReferenceSphere => sizeReferenceSphere;
+
+    // Resolve once, before playback. The same result is used for Static and Dynamic.
+    // No Transform is moved by this method; safe while generating an entire trial list.
+    public void ResolveAngularTrajectory(string direction, double staticAngleDeg,
+        double staticShiftPx, out Vector3 start, out Vector3 end)
+    {
+        if (disparityCalculator == null || sizeReferenceSphere == null || stereoCamera == null)
+            throw new InvalidOperationException("Assign Disparity Calculator, Size Reference Sphere and Stereo Camera.");
+        if (sizeReferenceSphere == transform || sizeReferenceSphere.IsChildOf(transform))
+            throw new InvalidOperationException("Reference Sphere must be stationary and separate from the moving sphere.");
+        bool away = string.Equals(direction, "Near_To_Far", StringComparison.Ordinal);
+        if (!away && !string.Equals(direction, "Far_To_Near", StringComparison.Ordinal))
+            throw new ArgumentException("Direction must be Near_To_Far or Far_To_Near.");
+        if (double.IsNaN(staticAngleDeg) || double.IsInfinity(staticAngleDeg))
+            throw new ArgumentException("Static disparity must be finite.");
+        start = new Vector3(comparisonX, comparisonY, away ? nearStartZ : farStartZ);
+        // The reference is calibrated to the Static ZDP. Never use the live Dynamic shift.
+        double referenceRaw = disparityCalculator.AngularRawDisparityPixels(sizeReferenceSphere.position);
+        double referenceAngle = disparityCalculator.AngularDisparityDeg(referenceRaw, staticShiftPx);
+        if (float.IsNaN(referenceZeroToleranceDeg) || float.IsInfinity(referenceZeroToleranceDeg) ||
+            referenceZeroToleranceDeg < 0f)
+            throw new InvalidOperationException("Reference Zero Tolerance must be finite and nonnegative.");
+        // Existing Unity scenes/prefabs may still hold the old serialized value (0.0001).
+        // Enforce the new minimum at runtime without rounding any disparity or position.
+        double effectiveZeroToleranceDeg = Math.Max(
+            (double)referenceZeroToleranceDeg, MinimumReferenceZeroToleranceDeg);
+        if (Math.Abs(referenceAngle) > effectiveZeroToleranceDeg)
+            Debug.LogWarning($"Reference Sphere is not exactly at Static ZDP: {referenceAngle:F8} deg " +
+                $"(tolerance: {effectiveZeroToleranceDeg:F8} deg). " +
+                $"Recommended Base Shift: {referenceRaw * 0.5:F8} px. " +
+                "Continuing with the requested Static absolute angle and the existing Base Shift.", this);
+        end = disparityCalculator.CalculatePositionFromStaticDisparity(
+            new Vector3(comparisonX, comparisonY, sizeReferenceSphere.position.z), staticAngleDeg, staticShiftPx);
+        // Preserve the meaning of the sign as the correct Near/Far answer.
+        double actualRelative = disparityCalculator.AngularDisparityDeg(
+            disparityCalculator.AngularRawDisparityPixels(end), staticShiftPx) - referenceAngle;
+        if (staticAngleDeg != 0 && Math.Sign(actualRelative) != Math.Sign(staticAngleDeg))
+            throw new InvalidOperationException("Requested absolute angle does not match the actual Near/Far relation. Recalibrate the Static ZDP.");
+        double startRaw = disparityCalculator.AngularRawDisparityPixels(start);
+        double endRaw = disparityCalculator.AngularRawDisparityPixels(end);
+        if (CameraDepth(start) <= 0 || CameraDepth(end) <= 0 ||
+            (away ? endRaw >= startRaw : endRaw <= startRaw) || Vector3.Distance(start, end) <= 0.000001f)
+            throw new InvalidOperationException("Start/end positions do not match the requested camera-space motion direction.");
+    }
+
     // Kept for compatibility with existing StimulusController calls only.
     [HideInInspector] [SerializeField] private float fadeDuration = 0.10f;
 
@@ -43,9 +102,26 @@ public class SphereController : MonoBehaviour
         CameraDepth(startPoint.position) > 0f && CameraDepth(endPoint.position) > 0f &&
         Vector3.Distance(startPoint.position, endPoint.position) > 0.000001f;
 
+    // Prevent P/Play from accidentally replaying stale markers after a failed manual load.
+    private bool manualTrajectoryBlocked;
+    public void BlockManualPlayback()
+    {
+        manualTrajectoryBlocked = true;
+    }
+
     private bool prepared;
     private bool scaleCompensationActive;
     private float moveStartedAt;
+
+#if UNITY_EDITOR
+    private void OnValidate()
+    {
+        if (!float.IsNaN(referenceZeroToleranceDeg) &&
+            !float.IsInfinity(referenceZeroToleranceDeg) &&
+            referenceZeroToleranceDeg < MinimumReferenceZeroToleranceDeg)
+            referenceZeroToleranceDeg = MinimumReferenceZeroToleranceDeg;
+    }
+#endif
 
     private void Awake() => ResetSphere();
 
@@ -115,6 +191,7 @@ public class SphereController : MonoBehaviour
         moveSpeed = speed;
         fadeDuration = fadeSeconds; // legacy API, no sphere fade is performed
         ResetSphere();
+        manualTrajectoryBlocked = false;
     }
 
     public void SetMoveSpeed(float speed)
@@ -152,6 +229,11 @@ public class SphereController : MonoBehaviour
     public void Play() => Restart();
     public void Restart()
     {
+        if (manualTrajectoryBlocked)
+        {
+            Debug.LogWarning("Manual playback blocked: load or apply a valid stimulus first.", this);
+            return;
+        }
         if (PrepareForPlayback()) StartPreparedPlayback();
     }
 

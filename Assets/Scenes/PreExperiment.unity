@@ -1040,7 +1040,13 @@ MonoBehaviour:
   endPoint: {fileID: 1371771791}
   moveSpeed: 2
   stereoCamera: {fileID: 1481926998}
-  sizeReferenceSphere: {fileID: 0}
+  sizeReferenceSphere: {fileID: 2109721607}
+  disparityCalculator: {fileID: 1910387835}
+  comparisonX: -0.5
+  comparisonY: 2
+  nearStartZ: -4.5
+  farStartZ: 4.5
+  referenceZeroToleranceDeg: 0.0001
   fadeDuration: 0.1
 --- !u!135 &41389709
 SphereCollider:
@@ -37391,7 +37397,7 @@ PrefabInstance:
       objectReference: {fileID: 0}
     - target: {fileID: 3668075183321211561, guid: 5c9f43b626dd81e4587ebd5d2fd97004, type: 3}
       propertyPath: m_LocalPosition.z
-      value: 0
+      value: -0.707
       objectReference: {fileID: 0}
     - target: {fileID: 3668075183321211561, guid: 5c9f43b626dd81e4587ebd5d2fd97004, type: 3}
       propertyPath: m_LocalRotation.w
@@ -45150,10 +45156,26 @@ MonoBehaviour:
   m_Script: {fileID: 11500000, guid: 239526770aff6d04b97d1b2912b941b9, type: 3}
   m_Name: 
   m_EditorClassIdentifier: Assembly-CSharp::StimulusController
+  manualDirection: Far_To_Near
+  manualStaticDisparityDeg: 0.025
+  saveAngularJson: 1
   sphereController: {fileID: 41389708}
   dhitController: {fileID: 651576302}
   saveButton: {fileID: 1782062407}
   loadButton: {fileID: 1607134959}
+  playAfterLoad: 0
+  currentFilePath: 
+  preview:
+    startPosition: {x: 0, y: 0, z: 0}
+    endPosition: {x: 0, y: 0, z: 0}
+  status: 
+  lastPlayedStimulusId: 
+  lastPlaybackMode: 
+  lastInitialShiftPx: 0
+  lastEndpointShiftPx: 0
+  lastActualMovementSec: 0
+  lastActualFadeSec: 0
+  lastPlaybackCompleted: 0
 --- !u!4 &1834423721
 Transform:
   m_ObjectHideFlags: 0

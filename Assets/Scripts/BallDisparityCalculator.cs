@@ -587,6 +587,77 @@ public class BallDisparityCalculator : MonoBehaviour
             (180.0 / System.Math.PI);
     }
 
+    // Angular stimuli use the same live camera/display calibration as this calculator.
+    public float AngularCurrentShiftPixels => imageController != null
+        ? imageController.shiftPixels : throw new System.InvalidOperationException("ImageController not assigned.");
+
+    private double AngularCameraFactor()
+    {
+        if (imageController == null || stereoCameraRoot == null || referenceCamera == null ||
+            referenceCamera.orthographic || !IsFinite(unityUnitToMm) || unityUnitToMm <= 0 ||
+            !IsFinite(displayPixelPitchMm) || displayPixelPitchMm <= 0 ||
+            !IsFinite(ViewingDistanceMm) || ViewingDistanceMm <= 0 || !IsFinite(IpdMm) || IpdMm <= 0)
+            throw new System.InvalidOperationException("Invalid angular stimulus camera/display calibration.");
+        int width = referenceCamera.targetTexture != null ? referenceCamera.targetTexture.width : referenceCamera.pixelWidth;
+        double k = 0.5 * width * System.Math.Abs(referenceCamera.projectionMatrix.m00)
+            * imageController.baseline / unityUnitToMm;
+        if (!IsFinite(k) || k <= 0)
+            throw new System.InvalidOperationException("Invalid focal length, render width or baseline.");
+        return k;
+    }
+
+    public double AngularRawDisparityPixels(Vector3 worldPosition)
+    {
+        double k = AngularCameraFactor();
+        double depth = Vector3.Dot(worldPosition - stereoCameraRoot.position, referenceCamera.transform.forward);
+        if (!IsFinite(depth) || depth <= 0)
+            throw new System.InvalidOperationException("Angular stimulus is behind the camera.");
+        return k / depth;
+    }
+
+    // Signed vergence-angle difference, restricted to the same non-divergent
+    // branch used by the DHIT control. No dependency on the live dynamic shift.
+    public double AngularDisparityDeg(double rawDisparityPx, double shiftPx)
+    {
+        double shifted = rawDisparityPx - 2.0 * shiftPx;
+        if (!IsFinite(shifted) || !IsFinite(displayPixelPitchMm) || displayPixelPitchMm <= 0 ||
+            IpdMm + shifted * displayPixelPitchMm < 0)
+            throw new System.InvalidOperationException("Disparity is outside the calibrated non-divergent vergence range.");
+        return BalancedAngleDeg(shifted);
+    }
+
+    public Vector3 CalculatePositionFromStaticDisparity(Vector3 targetPosition,
+        double targetAngleDeg, double staticShiftPx)
+    {
+        double k = AngularCameraFactor();
+        double beta = 2.0 * System.Math.Atan(IpdMm / (2.0 * ViewingDistanceMm));
+        double alpha = beta + targetAngleDeg * System.Math.PI / 180.0;
+        if (!IsFinite(alpha) || alpha < 0 || alpha >= System.Math.PI)
+            throw new System.InvalidOperationException("Requested static absolute angle is outside the vergence range.");
+        double rawTarget = (2.0 * ViewingDistanceMm * System.Math.Tan(alpha * 0.5) - IpdMm)
+            / displayPixelPitchMm + 2.0 * staticShiftPx;
+        Vector3 forward = referenceCamera.transform.forward;
+        if (!IsFinite(rawTarget) || rawTarget <= 0 || System.Math.Abs(forward.z) < 1e-6)
+            throw new System.InvalidOperationException("Cannot solve world Z for this angle/camera orientation.");
+        double currentDepth = Vector3.Dot(targetPosition - stereoCameraRoot.position, forward);
+        double z = targetPosition.z + (k / rawTarget - currentDepth) / forward.z;
+        if (!IsFinite(z) || System.Math.Abs(z) > float.MaxValue)
+            throw new System.InvalidOperationException("Invalid calculated world Z.");
+        targetPosition.z = (float)z;
+        double actual = AngularDisparityDeg(AngularRawDisparityPixels(targetPosition), staticShiftPx);
+        if (System.Math.Abs(actual - targetAngleDeg) > 0.00001)
+            throw new System.InvalidOperationException("World-coordinate precision is insufficient for the requested angle.");
+        return targetPosition;
+    }
+
+    // Retain the former public API for any other scene tools that still use it.
+    public Vector3 CalculatePositionFromRelativeDisparity(Vector3 referencePosition,
+        Vector3 targetPosition, double relativeAngleDeg, double staticShiftPx)
+    {
+        double referenceAngle = AngularDisparityDeg(AngularRawDisparityPixels(referencePosition), staticShiftPx);
+        return CalculatePositionFromStaticDisparity(targetPosition, referenceAngle + relativeAngleDeg, staticShiftPx);
+    }
+
     private bool balancedCacheValid;
     private BalancedZdpResult balancedCache;
     private double cachedDn, cachedDf, cachedZn, cachedZf;
