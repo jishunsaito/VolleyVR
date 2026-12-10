@@ -191,6 +191,12 @@ public class SphereController : MonoBehaviour
         moveSpeed = speed;
         fadeDuration = fadeSeconds; // legacy API, no sphere fade is performed
         ResetSphere();
+
+        // Preview the same apparent size immediately after loading a stimulus.
+        // ResetSphere has already restored and captured the uncompensated scale.
+        scaleCompensationActive = true;
+        ApplyApparentSize();
+
         manualTrajectoryBlocked = false;
     }
 
