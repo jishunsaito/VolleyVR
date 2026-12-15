@@ -120,11 +120,11 @@ public class UIController : MonoBehaviour
 
     [Header("Shift UI")]
 
-    [Tooltip("Static / Base Shift [px]。Dynamic時もこの値を基準にする。")]
+    [Tooltip("両眼合計の Static / Base Shift [px]。内部では左右に半分ずつ適用する。")]
     [SerializeField]
     private Slider shiftSlider;
 
-    [Tooltip("Static / Base Shift [px]。小数値も入力可能。")]
+    [Tooltip("両眼合計の Static / Base Shift [px]。小数値も入力可能。")]
     [SerializeField]
     private TMP_InputField shiftInputField;
 
@@ -241,8 +241,9 @@ public class UIController : MonoBehaviour
     // Slider Range
     // =========================================================
 
-    private int shiftMin = -500;
-    private int shiftMax = 500;
+    // Total binocular shift range (previous range was ±500 px per eye).
+    private int shiftMin = -1000;
+    private int shiftMax = 1000;
 
     private float focalLengthMin = 1.0f;
     private float focalLengthMax = 300.0f;
@@ -882,9 +883,9 @@ public class UIController : MonoBehaviour
             shiftSlider,
             shiftInputField,
 
-            GetBaseShiftPixels,
+            GetTotalBaseShiftPixels,
 
-            SetBaseShiftPixels,
+            SetTotalBaseShiftPixels,
 
             shiftMin,
             shiftMax,
@@ -896,27 +897,30 @@ public class UIController : MonoBehaviour
     }
 
 
-    private float GetBaseShiftPixels()
+    private float GetTotalBaseShiftPixels()
     {
         if (dhitController != null)
         {
-            return dhitController.BaseShiftPixels;
+            return 2f * dhitController.BaseShiftPixels;
         }
 
         return imageController != null
-            ? imageController.shiftPixels
+            ? 2f * imageController.shiftPixels
             : 0.0f;
     }
 
 
-    private void SetBaseShiftPixels(
+    private void SetTotalBaseShiftPixels(
         float value
     )
     {
+        // Convert the UI total to the existing signed per-eye shift.
+        // All disparity and DHIT computations retain their original units.
+        float perEyeShift = value * 0.5f;
         if (dhitController != null)
         {
             dhitController.SetBaseShiftPixels(
-                value
+                perEyeShift
             );
 
             return;
@@ -928,8 +932,7 @@ public class UIController : MonoBehaviour
          */
         if (imageController != null)
         {
-            imageController.shiftPixels =
-                value;
+            imageController.SetShiftPixels(perEyeShift);
         }
     }
 
@@ -939,7 +942,7 @@ public class UIController : MonoBehaviour
         RefreshParameter(
             shiftSlider,
             shiftInputField,
-            GetBaseShiftPixels(),
+            GetTotalBaseShiftPixels(),
             "F3",
             false
         );
@@ -1954,11 +1957,11 @@ public class UIController : MonoBehaviour
 
 
         float baseShiftPixels =
-            GetBaseShiftPixels();
+            GetTotalBaseShiftPixels();
 
         float dynamicShiftPixels =
             dhitController != null
-                ? dhitController.CurrentDynamicShiftPixels
+                ? 2f * dhitController.CurrentDynamicShiftPixels
                 : 0.0f;
 
         string shiftMode =
@@ -1973,14 +1976,15 @@ public class UIController : MonoBehaviour
 
             $"Shift Mode : {shiftMode}\n" +
 
-            $"Base Shift : " +
+            $"Base Shift (Total) : " +
             $"{baseShiftPixels:F3} px\n" +
 
-            $"Dynamic Shift : " +
+            $"Dynamic Shift (Total) : " +
             $"{dynamicShiftPixels:F3} px\n" +
 
-            $"Final Shift : " +
-            $"{imageController.shiftPixels:F3} px\n\n" +
+            $"Final Shift (Total) : " +
+            $"{(2f * imageController.shiftPixels):F3} px\n" +
+            $"Per-Eye Shift (L / R) : {imageController.shiftPixels:F3} / {(-imageController.shiftPixels):F3} px\n\n" +
 
 
             "<b>Stereo Camera Parameters</b>\n" +
@@ -2198,8 +2202,8 @@ public class UIController : MonoBehaviour
             out string zdpStatus))
         {
             text +=
-                $"Required Shift : {zdp.requiredShiftPixels:F3} px\n" +
-                $"Additional Shift : {zdp.additionalShiftPixels:+0.000;-0.000;0.000} px\n\n" +
+                $"Required Shift (Total) : {(2.0 * zdp.requiredShiftPixels):F3} px\n" +
+                $"Additional Shift (Total) : {(2.0 * zdp.additionalShiftPixels):+0.000;-0.000;0.000} px\n\n" +
                 $"World Z : {zdp.worldPosition.z:F3} (Unity units)\n" +
                 $"Camera Depth Z : {zdp.cameraDepthMeters:F3} m\n\n" +
                 $"Near Pole Angle : {zdp.nearAngleDeg:+0.000;-0.000;0.000}°\n" +

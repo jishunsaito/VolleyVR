@@ -5,6 +5,8 @@ Shader "Custom/ImageController"
     {
         [MainTexture]
         _MainTex ("Texture", 2D) = "white" {}
+        [HideInInspector] _StaticBackgroundTex ("Static background", 2D) = "black" {}
+        [HideInInspector] _UseStaticComposite ("Use Static Composite", Float) = 0
 
         _ShiftPixels (
             "Horizontal Shift Pixels", Float
@@ -14,6 +16,16 @@ Shader "Custom/ImageController"
         _PreviewMode (
             "Preview Mode", Float
         ) = 0
+
+        // RawImage output orientation. Preserve legacy mirror by default.
+        [Toggle] _MirrorX ("Mirror X (Eye Output Only)", Float) = 1
+        [Toggle] _FlipY ("Flip Y (Source Image)", Float) = 0
+
+        [HideInInspector] _SupersamplingScale ("Internal Resolution Scale", Float) = 1
+        [HideInInspector] _SupersampleOutput ("Filter Output Pixel Footprint", Float) = 1
+        [HideInInspector] _UseCurvedUvLut ("Use Curved UV LUT", Float) = 0
+        [HideInInspector] _CurvedUvLut ("Curved UV Coefficients", 2D) = "white" {}
+        [HideInInspector] _CurvedUvLutSize ("Curved UV LUT Width", Float) = 1
 
         _GuardBandPixels (
             "Guard Band Pixels Per Side", Float
@@ -106,10 +118,12 @@ Shader "Custom/ImageController"
             "Queue" = "Transparent"
             "RenderType" = "Transparent"
             "IgnoreProjector" = "True"
+            "CanUseSpriteAtlas" = "False"
         }
 
         Cull Off
         ZWrite Off
+        // Full-screen RawImage must not be occluded by scene depth.
         ZTest Always
 
         Blend SrcAlpha OneMinusSrcAlpha
@@ -128,14 +142,23 @@ Shader "Custom/ImageController"
 
             sampler2D _MainTex;
             float4 _MainTex_TexelSize;
+            sampler2D _StaticBackgroundTex;
+            float _UseStaticComposite;
 
             float _ShiftPixels;
             float _PreviewMode;
+            float _MirrorX;
+            float _FlipY;
 
+            float _SupersamplingScale;
+            float _SupersampleOutput;
+            float _UseCurvedUvLut;
+            sampler2D _CurvedUvLut;
+            float _CurvedUvLutSize;
             float _GuardBandPixels;
             float _GuardBandPixelsY;
 
-            fixed4 _OutOfRangeColor;
+            float4 _OutOfRangeColor;
             float _FadeAmount;
 
             float _CurvedCorrection;
@@ -162,7 +185,7 @@ Shader "Custom/ImageController"
             {
                 float4 vertex : POSITION;
                 float2 uv : TEXCOORD0;
-                fixed4 color : COLOR;
+                float4 color : COLOR;
             };
 
 
@@ -174,7 +197,7 @@ Shader "Custom/ImageController"
             {
                 float4 vertex : SV_POSITION;
                 float2 uv : TEXCOORD0;
-                fixed4 color : COLOR;
+                float4 color : COLOR;
 
                 // x: Curve radius
                 // y: Viewing distance
@@ -400,8 +423,8 @@ Shader "Custom/ImageController"
             // Experiment Fade
             // =========================================
 
-            fixed4 ApplyExperimentFade(
-                fixed4 inputColor
+            float4 ApplyExperimentFade(
+                float4 inputColor
             )
             {
                 float amount =
@@ -409,7 +432,7 @@ Shader "Custom/ImageController"
 
                 inputColor.rgb = lerp(
                     inputColor.rgb,
-                    fixed3(0.0, 0.0, 0.0),
+                    float3(0.0, 0.0, 0.0),
                     amount
                 );
 
@@ -427,12 +450,12 @@ Shader "Custom/ImageController"
             // Invalid Image Settings
             // =========================================
 
-            fixed4 GetOutOfRangeColor(
-                fixed4 vertexColor,
+            float4 GetOutOfRangeColor(
+                float4 vertexColor,
                 float previewEnabled
             )
             {
-                fixed4 outColor =
+                float4 outColor =
                     _OutOfRangeColor;
 
                 if (previewEnabled > 0.5)
@@ -448,11 +471,88 @@ Shader "Custom/ImageController"
             }
 
 
+            // Opaque dynamic stimuli on a transparent-black target. Composite at
+            // texel centers before interpolation at edges (avoids background halos).
+            // No static-vs-dynamic depth comparison: pilot for non-occluding stimuli.
+            float4 CompositeAtCenter(float2 uv)
+            {
+                float4 d = tex2Dlod(_MainTex, float4(uv, 0, 0));
+                float4 bg = tex2Dlod(_StaticBackgroundTex, float4(uv, 0, 0));
+                return float4(d.rgb + bg.rgb * (1.0 - d.a), d.a + bg.a * (1.0 - d.a));
+            }
+
+            float4 SampleOutputTap(float2 uv, float2 uvMin, float2 uvMax)
+            {
+                uv = clamp(uv, uvMin, uvMax);
+                float4 d = tex2Dlod(_MainTex, float4(uv, 0, 0));
+                [branch] if (_UseStaticComposite < 0.5) return d;
+                [branch] if (d.a <= 0.0) return tex2Dlod(_StaticBackgroundTex, float4(uv, 0, 0));
+                [branch] if (d.a >= 1.0) return d;
+                float2 size = _MainTex_TexelSize.zw;
+                float2 pix = uv * size - 0.5;
+                float2 cell = floor(pix);
+                float2 f = frac(pix);
+                float2 p00 = (cell + 0.5) / size;
+                float2 stepUV = 1.0 / size;
+                float4 c00 = CompositeAtCenter(clamp(p00, uvMin, uvMax));
+                float4 c10 = CompositeAtCenter(clamp(p00 + float2(stepUV.x, 0), uvMin, uvMax));
+                float4 c01 = CompositeAtCenter(clamp(p00 + float2(0, stepUV.y), uvMin, uvMax));
+                float4 c11 = CompositeAtCenter(clamp(p00 + stepUV, uvMin, uvMax));
+                return lerp(lerp(c00, c10, f.x), lerp(c01, c11, f.x), f.y);
+            }
+
+            float4 SampleGrid2(float2 uv, float2 dx, float2 dy, float2 uvMin, float2 uvMax)
+            {
+                float4 sum = float4(0.0, 0.0, 0.0, 0.0);
+                sum += SampleOutputTap(uv + dx * ((0.0 + 0.5) / 2.0 - 0.5) + dy * ((0.0 + 0.5) / 2.0 - 0.5), uvMin, uvMax);
+                sum += SampleOutputTap(uv + dx * ((1.0 + 0.5) / 2.0 - 0.5) + dy * ((0.0 + 0.5) / 2.0 - 0.5), uvMin, uvMax);
+                sum += SampleOutputTap(uv + dx * ((0.0 + 0.5) / 2.0 - 0.5) + dy * ((1.0 + 0.5) / 2.0 - 0.5), uvMin, uvMax);
+                sum += SampleOutputTap(uv + dx * ((1.0 + 0.5) / 2.0 - 0.5) + dy * ((1.0 + 0.5) / 2.0 - 0.5), uvMin, uvMax);
+                return sum * (1.0 / 4.0);
+            }
+
+            float4 SampleGrid3(float2 uv, float2 dx, float2 dy, float2 uvMin, float2 uvMax)
+            {
+                float4 sum = float4(0.0, 0.0, 0.0, 0.0);
+                sum += SampleOutputTap(uv + dx * ((0.0 + 0.5) / 3.0 - 0.5) + dy * ((0.0 + 0.5) / 3.0 - 0.5), uvMin, uvMax);
+                sum += SampleOutputTap(uv + dx * ((1.0 + 0.5) / 3.0 - 0.5) + dy * ((0.0 + 0.5) / 3.0 - 0.5), uvMin, uvMax);
+                sum += SampleOutputTap(uv + dx * ((2.0 + 0.5) / 3.0 - 0.5) + dy * ((0.0 + 0.5) / 3.0 - 0.5), uvMin, uvMax);
+                sum += SampleOutputTap(uv + dx * ((0.0 + 0.5) / 3.0 - 0.5) + dy * ((1.0 + 0.5) / 3.0 - 0.5), uvMin, uvMax);
+                sum += SampleOutputTap(uv + dx * ((1.0 + 0.5) / 3.0 - 0.5) + dy * ((1.0 + 0.5) / 3.0 - 0.5), uvMin, uvMax);
+                sum += SampleOutputTap(uv + dx * ((2.0 + 0.5) / 3.0 - 0.5) + dy * ((1.0 + 0.5) / 3.0 - 0.5), uvMin, uvMax);
+                sum += SampleOutputTap(uv + dx * ((0.0 + 0.5) / 3.0 - 0.5) + dy * ((2.0 + 0.5) / 3.0 - 0.5), uvMin, uvMax);
+                sum += SampleOutputTap(uv + dx * ((1.0 + 0.5) / 3.0 - 0.5) + dy * ((2.0 + 0.5) / 3.0 - 0.5), uvMin, uvMax);
+                sum += SampleOutputTap(uv + dx * ((2.0 + 0.5) / 3.0 - 0.5) + dy * ((2.0 + 0.5) / 3.0 - 0.5), uvMin, uvMax);
+                return sum * (1.0 / 9.0);
+            }
+
+            float4 SampleGrid4(float2 uv, float2 dx, float2 dy, float2 uvMin, float2 uvMax)
+            {
+                float4 sum = float4(0.0, 0.0, 0.0, 0.0);
+                sum += SampleOutputTap(uv + dx * ((0.0 + 0.5) / 4.0 - 0.5) + dy * ((0.0 + 0.5) / 4.0 - 0.5), uvMin, uvMax);
+                sum += SampleOutputTap(uv + dx * ((1.0 + 0.5) / 4.0 - 0.5) + dy * ((0.0 + 0.5) / 4.0 - 0.5), uvMin, uvMax);
+                sum += SampleOutputTap(uv + dx * ((2.0 + 0.5) / 4.0 - 0.5) + dy * ((0.0 + 0.5) / 4.0 - 0.5), uvMin, uvMax);
+                sum += SampleOutputTap(uv + dx * ((3.0 + 0.5) / 4.0 - 0.5) + dy * ((0.0 + 0.5) / 4.0 - 0.5), uvMin, uvMax);
+                sum += SampleOutputTap(uv + dx * ((0.0 + 0.5) / 4.0 - 0.5) + dy * ((1.0 + 0.5) / 4.0 - 0.5), uvMin, uvMax);
+                sum += SampleOutputTap(uv + dx * ((1.0 + 0.5) / 4.0 - 0.5) + dy * ((1.0 + 0.5) / 4.0 - 0.5), uvMin, uvMax);
+                sum += SampleOutputTap(uv + dx * ((2.0 + 0.5) / 4.0 - 0.5) + dy * ((1.0 + 0.5) / 4.0 - 0.5), uvMin, uvMax);
+                sum += SampleOutputTap(uv + dx * ((3.0 + 0.5) / 4.0 - 0.5) + dy * ((1.0 + 0.5) / 4.0 - 0.5), uvMin, uvMax);
+                sum += SampleOutputTap(uv + dx * ((0.0 + 0.5) / 4.0 - 0.5) + dy * ((2.0 + 0.5) / 4.0 - 0.5), uvMin, uvMax);
+                sum += SampleOutputTap(uv + dx * ((1.0 + 0.5) / 4.0 - 0.5) + dy * ((2.0 + 0.5) / 4.0 - 0.5), uvMin, uvMax);
+                sum += SampleOutputTap(uv + dx * ((2.0 + 0.5) / 4.0 - 0.5) + dy * ((2.0 + 0.5) / 4.0 - 0.5), uvMin, uvMax);
+                sum += SampleOutputTap(uv + dx * ((3.0 + 0.5) / 4.0 - 0.5) + dy * ((2.0 + 0.5) / 4.0 - 0.5), uvMin, uvMax);
+                sum += SampleOutputTap(uv + dx * ((0.0 + 0.5) / 4.0 - 0.5) + dy * ((3.0 + 0.5) / 4.0 - 0.5), uvMin, uvMax);
+                sum += SampleOutputTap(uv + dx * ((1.0 + 0.5) / 4.0 - 0.5) + dy * ((3.0 + 0.5) / 4.0 - 0.5), uvMin, uvMax);
+                sum += SampleOutputTap(uv + dx * ((2.0 + 0.5) / 4.0 - 0.5) + dy * ((3.0 + 0.5) / 4.0 - 0.5), uvMin, uvMax);
+                sum += SampleOutputTap(uv + dx * ((3.0 + 0.5) / 4.0 - 0.5) + dy * ((3.0 + 0.5) / 4.0 - 0.5), uvMin, uvMax);
+                return sum * (1.0 / 16.0);
+            }
+
             // =========================================
             // Fragment Shader
             // =========================================
 
-            fixed4 frag(v2f input) : SV_Target
+            float4 frag(v2f input) : SV_Target
             {
                 // -------------------------------------
                 // Source image dimensions
@@ -469,11 +569,13 @@ Shader "Custom/ImageController"
                 // Guard band
                 // -------------------------------------
 
+                // All script parameters are in native display pixels.
+                float ssaa = clamp(_SupersamplingScale, 1.0, 4.0);
                 float guardX =
-                    max(_GuardBandPixels, 0.0);
+                    max(_GuardBandPixels, 0.0) * ssaa;
 
                 float guardY =
-                    max(_GuardBandPixelsY, 0.0);
+                    max(_GuardBandPixelsY, 0.0) * ssaa;
 
                 float visibleWidth =
                     sourceWidth - 2.0 * guardX;
@@ -508,22 +610,35 @@ Shader "Custom/ImageController"
 
                 if (_CurvedCorrection > 0.5)
                 {
-                    logicalUV = CurvedToPlaneUV(
-                        input.uv,
-                        input.curveParams,
-                        input.planeParams
-                    );
+                    if (_UseCurvedUvLut > 0.5)
+                    {
+                        // Cylindrical mapping is separable: x = a(u), y = b(u)*v+c(u).
+                        // LUT includes both endpoints; sample at texel centres.
+                        float lutU = (input.uv.x * (_CurvedUvLutSize - 1.0) + 0.5)
+                                     / _CurvedUvLutSize;
+                        float3 coeff = tex2Dlod(_CurvedUvLut, float4(lutU, 0.5, 0.0, 0.0)).rgb;
+                        logicalUV = float2(coeff.x, coeff.y * input.uv.y + coeff.z);
+                    }
+                    else
+                    {
+                        logicalUV = CurvedToPlaneUV(input.uv, input.curveParams, input.planeParams);
+                    }
                 }
 
 
                 // -------------------------------------
-                // 2. Existing horizontal flip
+                // 2. Output orientation (legacy mirror by default)
                 // -------------------------------------
 
-                if (previewEnabled <= 0.5)
+                if (previewEnabled <= 0.5 && _MirrorX > 0.5)
                 {
-                    logicalUV.x =
-                        1.0 - logicalUV.x;
+                    logicalUV.x = 1.0 - logicalUV.x;
+                }
+
+                // Optional source orientation correction, per material.
+                if (_FlipY > 0.5)
+                {
+                    logicalUV.y = 1.0 - logicalUV.y;
                 }
 
 
@@ -534,7 +649,7 @@ Shader "Custom/ImageController"
                 float sourcePixelX =
                     guardX +
                     logicalUV.x * visibleWidth +
-                    _ShiftPixels;
+                    _ShiftPixels * ssaa;
 
                 float sourcePixelY =
                     guardY +
@@ -542,38 +657,28 @@ Shader "Custom/ImageController"
 
 
                 // -------------------------------------
-                // 4. Clamp to nearest edge pixel
-                //
-                // Extend the boundary color instead
-                // of filling outside regions with black.
+                // 4-5. Sample the footprint of one output pixel.
+                // Derivatives are taken BEFORE edge clamping, so curvature,
+                // mirror, and viewport scaling are included in the footprint.
+                // All taps are averaged in Unity's working color space.
+                // Set Project Color Space = Linear for linear-light averaging.
                 // -------------------------------------
-
-                sourcePixelX = clamp(
-                    sourcePixelX,
-                    0.5,
-                    sourceWidth - 0.5
-                );
-
-                sourcePixelY = clamp(
-                    sourcePixelY,
-                    0.5,
-                    sourceHeight - 0.5
-                );
-
-
-                // -------------------------------------
-                // 5. Texture sampling
-                // -------------------------------------
-
-                float2 sampleUV = float2(
-                    sourcePixelX / sourceWidth,
-                    sourcePixelY / sourceHeight
-                );
-
-                fixed4 color = tex2D(
-                    _MainTex,
-                    sampleUV
-                );
+                float2 sourceSize = float2(sourceWidth, sourceHeight);
+                float2 sampleUV = float2(sourcePixelX, sourcePixelY) / sourceSize;
+                float2 dx = ddx(sampleUV);
+                float2 dy = ddy(sampleUV);
+                float2 uvMin = 0.5 / sourceSize;
+                float2 uvMax = 1.0 - uvMin;
+                float4 color;
+                // Uniform material settings. Each mode has a fixed sample count.
+                [branch] if (_SupersampleOutput < 0.5 || ssaa < 1.5)
+                    color = SampleOutputTap(sampleUV, uvMin, uvMax);
+                else if (ssaa < 2.5)
+                    color = SampleGrid2(sampleUV, dx, dy, uvMin, uvMax);
+                else if (ssaa < 3.5)
+                    color = SampleGrid3(sampleUV, dx, dy, uvMin, uvMax);
+                else
+                    color = SampleGrid4(sampleUV, dx, dy, uvMin, uvMax);
 
 
                 // -------------------------------------

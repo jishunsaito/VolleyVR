@@ -1,6 +1,8 @@
 using System.Collections;
 using UnityEngine;
 using UnityEngine.UI;
+using UnityEngine.Rendering;
+using UnityEngine.Rendering.Universal;
 
 public class ImageController : MonoBehaviour
 {
@@ -104,6 +106,10 @@ public class ImageController : MonoBehaviour
     // Preview RawImages
     // =========================================================
 
+    [Header("Main Output RawImages (optional, recommended)")]
+    [SerializeField] private RawImage leftOutputRawImage;
+    [SerializeField] private RawImage rightOutputRawImage;
+
     [Header("Preview RawImages")]
     [SerializeField]
     private RawImage leftPreviewRawImage;
@@ -140,7 +146,7 @@ public class ImageController : MonoBehaviour
     [Header("Image Shift")]
 
     [Tooltip(
-        "最終的に描画へ適用するShift量 [pixel]。\n" +
+        "最終的に描画へ適用する片眼Shift量 [native display pixel]。\n" +
         "Static / Dynamicの管理はDHITController側で行い、" +
         "ImageControllerは最終Shiftを受け取って描画へ反映する。"
     )]
@@ -181,6 +187,41 @@ public class ImageController : MonoBehaviour
     [Min(0)]
     [SerializeField]
     private int guardBandPixels = 500;
+
+    // All public shift/disparity values remain in native display pixels.
+    // Quality settings are applied once at startup (change outside Play Mode).
+    public enum SupersamplingMode { Off = 1, X2 = 2, X3 = 3, X4 = 4 }
+    public enum MsaaMode { Off = 1, X2 = 2, X4 = 4, X8 = 8 }
+
+    [Header("Rendering Quality (applied at startup)")]
+    [Tooltip("Linear resolution multiplier for both stereo render textures.")]
+    [SerializeField] private SupersamplingMode supersampling = SupersamplingMode.X2;
+    [Tooltip("MSAA samples per internal pixel. Start with Off when using SSAA.")]
+    [SerializeField] private MsaaMode msaa = MsaaMode.Off;
+    [Tooltip("Use the SSAA output filter in experimenter previews as well.")]
+    [SerializeField] private bool supersamplePreview = false;
+
+    [Tooltip("Precompute fixed curved-display UV coefficients at startup. Disable to compare against the original analytic mapping. Restart Play Mode after changing display geometry.")]
+    [SerializeField] private bool useCurvedUvLut = true;
+    private const int CurvedUvLutResolution = 8192;
+    private readonly System.Collections.Generic.Dictionary<Material, Texture2D> curvedUvLuts =
+        new System.Collections.Generic.Dictionary<Material, Texture2D>();
+
+    private int activeGuardBandPixels;
+    public int EffectiveSupersamplingScale { get; private set; } = 1;
+    public int EffectiveMsaaSamples { get; private set; } = 1;
+    public bool RenderingQualityReady { get; private set; }
+
+    // Width for f_px = width/2 * |m00|, including guard band but NOT SSAA.
+    // Divide only our runtime textures, not unrelated cameras or original RTs.
+    public double GetDisplayEquivalentImageWidth(Camera camera)
+    {
+        if (camera == null) return 0.0;
+        RenderTexture target = camera.targetTexture;
+        if (target == null) return camera.pixelWidth;
+        bool isOurTexture = target == leftGuardTexture || target == rightGuardTexture;
+        return (double)target.width / (isOurTexture ? EffectiveSupersamplingScale : 1);
+    }
 
 
     // =========================================================
@@ -285,6 +326,11 @@ public class ImageController : MonoBehaviour
     private static readonly int PreviewModeProperty =
         Shader.PropertyToID("_PreviewMode");
 
+    private static readonly int SupersamplingScaleProperty =
+        Shader.PropertyToID("_SupersamplingScale");
+    private static readonly int OutputFilterProperty =
+        Shader.PropertyToID("_SupersampleOutput");
+
     private static readonly int MainTextureProperty =
         Shader.PropertyToID("_MainTex");
 
@@ -301,6 +347,8 @@ public class ImageController : MonoBehaviour
 
     private Vector2 originalLeftSensorSize;
     private Vector2 originalRightSensorSize;
+    private bool originalLeftAllowMsaa, originalRightAllowMsaa;
+    private bool originalLeftAllowDynamicResolution, originalRightAllowDynamicResolution;
 
 
     // =========================================================
@@ -350,10 +398,12 @@ public class ImageController : MonoBehaviour
         CreateGuardBandRenderTextures();
 
         ApplyTexturesToMaterials();
+        StopStaticBackgroundCache();
 
         // ApplyMaterialModes();
 
         ValidateMaterials();
+        BuildCurvedUvLuts();
 
         InvalidateAppliedParameters();
         ApplyAllParameters();
@@ -401,15 +451,265 @@ public class ImageController : MonoBehaviour
         ApplyFade();
     }
 
+    private void LateUpdate()
+    {
+        UpdateStaticBackgroundCache();
+    }
+
+    private void OnDisable()
+    {
+        StopStaticBackgroundCache();
+    }
+
     private void OnDestroy()
     {
+        StopStaticBackgroundCache();
         StopFadeCoroutine();
 
         RestoreOriginalCameraSettings();
 
         ReleaseGuardBandTextures();
+        ReleaseCurvedUvLuts();
     }
 
+
+    // =========================================================
+    // URP fixed-background cache (opaque, non-occluding pilot)
+    // =========================================================
+    [Header("Static Background Optimization")]
+    [Tooltip("URP: cache static color once; render dynamic opaque stimuli separately. No cross-layer depth test.")]
+    [SerializeField] private bool cacheStaticBackground = false;
+    [Tooltip("Explicit opt-in: the dynamic objects must not be occluded by static objects. For validation only until image equivalence is verified.")]
+    [SerializeField] private bool allowUnoccludedComposite = false;
+    [Tooltip("Moving or visibility-changing renderers. If Nothing, use DynamicStimulus.")]
+    [SerializeField] private LayerMask dynamicStimulusLayers;
+
+    public bool StaticBackgroundCacheActive => cachedLeft != null && cachedRight != null;
+    private bool staticBackgroundDirty = true;
+    private int cachedDynamicMask;
+    private CachedEye cachedLeft, cachedRight;
+
+    private sealed class CachedEye
+    {
+        public Camera camera;
+        public RenderTexture output, color;
+        public bool originallyEnabled, captured;
+        public Matrix4x4 view, projection;
+        public Color clearColor;
+        public CameraClearFlags clearFlags;
+        public int cullingMask;
+        public readonly UniversalRenderPipeline.SingleCameraRequest request = new UniversalRenderPipeline.SingleCameraRequest();
+    }
+
+    [ContextMenu("Rebuild Static Background")]
+    public void InvalidateStaticBackground() => staticBackgroundDirty = true;
+
+    private int ResolveDynamicStimulusMask()
+    {
+        int mask = dynamicStimulusLayers.value;
+        if (mask == 0) mask = LayerMask.GetMask("DynamicStimulus");
+        if (mask == 0) throw new System.InvalidOperationException("Assign the DynamicStimulus layer.");
+        return mask;
+    }
+
+    private static void ValidateCacheCamera(Camera camera, RenderTexture output, int dynamicMask)
+    {
+        if (camera == null || output == null || !output.IsCreated() || !camera.gameObject.activeInHierarchy)
+            throw new System.InvalidOperationException("Missing active stereo camera or runtime RT.");
+        var data = camera.GetUniversalAdditionalCameraData();
+        if (data.renderType != CameraRenderType.Base || (data.cameraStack != null && data.cameraStack.Count != 0))
+            throw new System.InvalidOperationException(camera.name + ": use Base camera without camera stacking.");
+        if (camera.allowHDR || data.renderPostProcessing || data.antialiasing != AntialiasingMode.None)
+            throw new System.InvalidOperationException(camera.name + ": disable HDR, post-processing and camera AA.");
+        if (camera.rect != new Rect(0f, 0f, 1f, 1f) || camera.allowDynamicResolution)
+            throw new System.InvalidOperationException(camera.name + ": use full viewport and no dynamic resolution.");
+        if (camera.clearFlags != CameraClearFlags.Skybox && camera.clearFlags != CameraClearFlags.SolidColor)
+            throw new System.InvalidOperationException(camera.name + ": use Skybox or Solid Color.");
+        if (output.antiAliasing != 1 || output.depth < 16 ||
+            !UnityEngine.Experimental.Rendering.GraphicsFormatUtility.HasAlphaChannel(output.graphicsFormat))
+            throw new System.InvalidOperationException(camera.name + ": use MSAA Off, a depth buffer, and an RGBA color format with alpha.");
+        if ((camera.cullingMask & dynamicMask) == 0 || (camera.cullingMask & ~dynamicMask) == 0)
+            throw new System.InvalidOperationException(camera.name + ": Culling Mask must include static and dynamic layers.");
+    }
+
+    private CachedEye CreateCachedEye(Camera camera, RenderTexture output)
+    {
+        var eye = new CachedEye { camera = camera, output = output, originallyEnabled = camera.enabled };
+        try
+        {
+            eye.color = CreateGuardTexture(output.descriptor, camera.name + "_URP_StaticColor");
+            eye.request.destination = eye.color;
+            if (!RenderPipeline.SupportsRenderRequest(camera, eye.request))
+                throw new System.InvalidOperationException(camera.name + ": URP SingleCameraRequest unsupported.");
+            return eye;
+        }
+        catch { ReleaseCachedEye(eye); throw; }
+    }
+
+    private static void BindCacheMaterial(Material material, RenderTexture background)
+    {
+        if (material == null) return;
+        if (!material.HasProperty("_UseStaticComposite") || !material.HasProperty("_StaticBackgroundTex"))
+        {
+            if (background != null) throw new System.InvalidOperationException("Replace ImageController.shader with the URP cache version.");
+            return;
+        }
+        material.SetTexture("_StaticBackgroundTex", background);
+        material.SetFloat("_UseStaticComposite", background != null ? 1f : 0f);
+    }
+
+    private void StartStaticBackgroundCache(int dynamicMask)
+    {
+        if (!allowUnoccludedComposite)
+            throw new System.InvalidOperationException("Enable Allow Unoccluded Composite only if the dynamic stimuli never need static-scene occlusion.");
+        if (!RenderingQualityReady || EffectiveMsaaSamples != 1)
+            throw new System.InvalidOperationException("Rendering quality must be ready and MSAA Off.");
+        var asset = GraphicsSettings.currentRenderPipeline as UniversalRenderPipelineAsset;
+        if (asset == null || Mathf.Abs(asset.renderScale - 1f) > 0.00001f)
+            throw new System.InvalidOperationException("URP asset with Render Scale = 1 is required.");
+        if (leftCamera == null || rightCamera == null || !leftCamera.enabled || !rightCamera.enabled)
+            throw new System.InvalidOperationException("Enable both cameras before starting cache mode.");
+        ValidateCacheCamera(leftCamera, leftGuardTexture, dynamicMask);
+        ValidateCacheCamera(rightCamera, rightGuardTexture, dynamicMask);
+        var mats = new System.Collections.Generic.HashSet<Material>();
+        foreach (Material m in new[] { leftMaterial, rightMaterial, leftPreviewMaterial, rightPreviewMaterial })
+            if (m != null && !mats.Add(m)) throw new System.InvalidOperationException("Use separate materials for all output/preview images.");
+        if (leftMaterial == null || rightMaterial == null)
+            throw new System.InvalidOperationException("Assign both output materials.");
+        cachedLeft = CreateCachedEye(leftCamera, leftGuardTexture);
+        cachedRight = CreateCachedEye(rightCamera, rightGuardTexture);
+        cachedDynamicMask = dynamicMask;
+        leftCamera.enabled = rightCamera.enabled = false;
+        staticBackgroundDirty = true;
+        Debug.Log("[ImageController] URP background cache enabled. Opaque, non-occluding pilot; validate before data collection.", this);
+    }
+
+    private static bool NeedsStaticCapture(CachedEye eye)
+    {
+        Camera cam = eye.camera;
+        return !eye.captured || !eye.view.Equals(cam.worldToCameraMatrix) ||
+            !eye.projection.Equals(cam.projectionMatrix) || !eye.clearColor.Equals(cam.backgroundColor) ||
+            eye.clearFlags != cam.clearFlags || eye.cullingMask != cam.cullingMask || !eye.color.IsCreated();
+    }
+
+    private static void RenderCachedPass(CachedEye eye, RenderTexture target, int mask, bool dynamicPass)
+    {
+        Camera cam = eye.camera;
+        var data = cam.GetUniversalAdditionalCameraData();
+        int oldMask = cam.cullingMask;
+        CameraClearFlags oldFlags = cam.clearFlags;
+        Color oldColor = cam.backgroundColor;
+        bool oldShadows = data.renderShadows;
+        RenderTexture oldTarget = cam.targetTexture;
+        Matrix4x4 originalProjection = cam.projectionMatrix;
+        try
+        {
+            cam.targetTexture = target;
+            Matrix4x4 projection = cam.projectionMatrix;
+            for (int i = 0; i < 16; i++)
+                if (Mathf.Abs(projection[i] - originalProjection[i]) > 0.000001f)
+                    throw new System.InvalidOperationException(cam.name + ": projection changed when binding cache target.");
+            cam.cullingMask = mask;
+            if (dynamicPass)
+            {
+                cam.clearFlags = CameraClearFlags.SolidColor;
+                cam.backgroundColor = Color.clear;
+                data.renderShadows = false;
+            }
+            eye.request.destination = target;
+            RenderPipeline.SubmitRenderRequest(cam, eye.request);
+        }
+        finally
+        {
+            cam.targetTexture = oldTarget;
+            cam.cullingMask = oldMask;
+            cam.clearFlags = oldFlags;
+            cam.backgroundColor = oldColor;
+            data.renderShadows = oldShadows;
+        }
+    }
+
+    private static void CaptureStaticEye(CachedEye eye, int dynamicMask)
+    {
+        Camera cam = eye.camera;
+        if (!eye.color.IsCreated() && !eye.color.Create()) throw new System.InvalidOperationException("Static RT creation failed.");
+        RenderCachedPass(eye, eye.color, cam.cullingMask & ~dynamicMask, false);
+        eye.view = cam.worldToCameraMatrix;
+        eye.projection = cam.projectionMatrix;
+        eye.clearColor = cam.backgroundColor;
+        eye.clearFlags = cam.clearFlags;
+        eye.cullingMask = cam.cullingMask;
+        eye.captured = true;
+    }
+
+    private static void RenderDynamicEye(CachedEye eye, int dynamicMask)
+    {
+        // Reuse original runtime output RT: no full-frame background copy.
+        RenderCachedPass(eye, eye.output, eye.camera.cullingMask & dynamicMask, true);
+    }
+
+    private void UpdateStaticBackgroundCache()
+    {
+        if (!cacheStaticBackground)
+        {
+            if (cachedLeft != null || cachedRight != null) StopStaticBackgroundCache();
+            return;
+        }
+        try
+        {
+            if (!allowUnoccludedComposite) throw new System.InvalidOperationException("Unoccluded pilot not authorized.");
+            int mask = ResolveDynamicStimulusMask();
+            if (StaticBackgroundCacheActive && (mask != cachedDynamicMask || cachedLeft.camera != leftCamera ||
+                cachedRight.camera != rightCamera || cachedLeft.output != leftGuardTexture || cachedRight.output != rightGuardTexture))
+                StopStaticBackgroundCache();
+            if (!StaticBackgroundCacheActive) StartStaticBackgroundCache(mask);
+            ValidateCacheCamera(leftCamera, leftGuardTexture, mask);
+            ValidateCacheCamera(rightCamera, rightGuardTexture, mask);
+            leftCamera.enabled = rightCamera.enabled = false;
+            if (staticBackgroundDirty || NeedsStaticCapture(cachedLeft) || NeedsStaticCapture(cachedRight))
+            {
+                CaptureStaticEye(cachedLeft, mask);
+                CaptureStaticEye(cachedRight, mask);
+                BindCacheMaterial(leftMaterial, cachedLeft.color);
+                BindCacheMaterial(leftPreviewMaterial, cachedLeft.color);
+                BindCacheMaterial(rightMaterial, cachedRight.color);
+                BindCacheMaterial(rightPreviewMaterial, cachedRight.color);
+                staticBackgroundDirty = false;
+                Debug.Log("[ImageController] URP static color captured for both eyes.", this);
+            }
+            RenderDynamicEye(cachedLeft, mask);
+            RenderDynamicEye(cachedRight, mask);
+        }
+        catch (System.Exception ex)
+        {
+            StopStaticBackgroundCache();
+            cacheStaticBackground = false;
+            Debug.LogError("[ImageController] URP cache FAILED; normal rendering restored. Do not collect data. " + ex.Message, this);
+        }
+    }
+
+    private void StopStaticBackgroundCache()
+    {
+        BindCacheMaterial(leftMaterial, null);
+        BindCacheMaterial(rightMaterial, null);
+        BindCacheMaterial(leftPreviewMaterial, null);
+        BindCacheMaterial(rightPreviewMaterial, null);
+        ReleaseCachedEye(cachedLeft);
+        ReleaseCachedEye(cachedRight);
+        cachedLeft = cachedRight = null;
+        staticBackgroundDirty = true;
+    }
+
+    private void ReleaseCachedEye(CachedEye eye)
+    {
+        if (eye == null) return;
+        if (eye.camera != null)
+        {
+            eye.camera.targetTexture = eye.output;
+            eye.camera.enabled = eye.originallyEnabled;
+        }
+        if (eye.color != null) { eye.color.Release(); Destroy(eye.color); }
+    }
 
     // =========================================================
     // Experiment Fade
@@ -616,6 +916,8 @@ public class ImageController : MonoBehaviour
 
             originalLeftSensorSize =
                 leftCamera.sensorSize;
+            originalLeftAllowMsaa = leftCamera.allowMSAA;
+            originalLeftAllowDynamicResolution = leftCamera.allowDynamicResolution;
         }
 
         if (rightCamera != null)
@@ -625,6 +927,8 @@ public class ImageController : MonoBehaviour
 
             originalRightSensorSize =
                 rightCamera.sensorSize;
+            originalRightAllowMsaa = rightCamera.allowMSAA;
+            originalRightAllowDynamicResolution = rightCamera.allowDynamicResolution;
         }
     }
 
@@ -635,85 +939,109 @@ public class ImageController : MonoBehaviour
 
     private void CreateGuardBandRenderTextures()
     {
-        if (leftCamera == null ||
-            rightCamera == null)
+        RenderingQualityReady = false;
+        EffectiveSupersamplingScale = 1;
+        EffectiveMsaaSamples = 1;
+        activeGuardBandPixels = 0;
+
+        try
         {
-            Debug.LogError(
-                "LeftCamera / RightCamera が設定されていません。",
-                this
-            );
+            if (leftCamera == null || rightCamera == null ||
+                originalLeftTexture == null || originalRightTexture == null)
+                throw new System.InvalidOperationException("Assign both stereo cameras and their original RenderTextures.");
+            if (originalLeftTexture.width != originalRightTexture.width ||
+                originalLeftTexture.height != originalRightTexture.height)
+                throw new System.InvalidOperationException("Left/right native RenderTexture sizes must match.");
 
-            return;
+            int scale = Mathf.Clamp((int)supersampling, 1, 4);
+            int requestedMsaa = (int)msaa;
+            if (requestedMsaa != 1 && requestedMsaa != 2 && requestedMsaa != 4 && requestedMsaa != 8)
+                throw new System.InvalidOperationException("Invalid MSAA sample count.");
+            int guard = Mathf.Max(0, guardBandPixels);
+            RenderTextureDescriptor leftDesc = MakeGuardDescriptor(originalLeftTexture, scale, guard, requestedMsaa);
+            RenderTextureDescriptor rightDesc = MakeGuardDescriptor(originalRightTexture, scale, guard, requestedMsaa);
+
+            // Do not silently change an experimental condition on unsupported hardware.
+            int leftSupported = SystemInfo.GetRenderTextureSupportedMSAASampleCount(leftDesc);
+            int rightSupported = SystemInfo.GetRenderTextureSupportedMSAASampleCount(rightDesc);
+            if (requestedMsaa > 1 && (leftSupported < requestedMsaa || rightSupported < requestedMsaa))
+                throw new System.InvalidOperationException($"MSAA {requestedMsaa}x unsupported (L={leftSupported}, R={rightSupported}). Select a lower value.");
+
+            leftGuardTexture = CreateGuardTexture(leftDesc, "LeftEye_GuardBand_SSAA");
+            rightGuardTexture = CreateGuardTexture(rightDesc, "RightEye_GuardBand_SSAA");
+            if (leftGuardTexture.antiAliasing != requestedMsaa || rightGuardTexture.antiAliasing != requestedMsaa)
+                throw new System.InvalidOperationException("Actual MSAA does not match requested MSAA.");
+
+            EffectiveSupersamplingScale = scale;
+            EffectiveMsaaSamples = requestedMsaa;
+            activeGuardBandPixels = guard;
+            leftCamera.allowMSAA = requestedMsaa > 1;
+            rightCamera.allowMSAA = requestedMsaa > 1;
+            leftCamera.allowDynamicResolution = false;
+            rightCamera.allowDynamicResolution = false;
+            leftCamera.targetTexture = leftGuardTexture;
+            rightCamera.targetTexture = rightGuardTexture;
+            ApplyGuardBandSensorSize();
+            RenderingQualityReady = true;
+
+            Debug.Log($"[ImageController] Native={originalLeftTexture.width}x{originalLeftTexture.height}, " +
+                $"Render={leftDesc.width}x{leftDesc.height}, SSAA={scale}x, MSAA={requestedMsaa}x, " +
+                $"Guard={guard}px/side, ColorSpace={QualitySettings.activeColorSpace}, " +
+                $"RT format L={leftGuardTexture.graphicsFormat}, R={rightGuardTexture.graphicsFormat}.", this);
+            if (QualitySettings.activeColorSpace != ColorSpace.Linear)
+                Debug.LogWarning("[ImageController] Use Linear Color Space for linear-light interpolation. Current output averages in the working color space.", this);
         }
-
-        if (originalLeftTexture == null ||
-            originalRightTexture == null)
+        catch (System.Exception ex)
         {
-            Debug.LogError(
-                "LeftCamera / RightCamera に" +
-                "元のRenderTextureを設定してください。",
-                this
-            );
-
-            return;
+            // Restore the original pipeline for troubleshooting only. Never use this run for data collection.
+            RestoreOriginalCameraSettings();
+            ReleaseGuardBandTextures();
+            EffectiveSupersamplingScale = 1;
+            EffectiveMsaaSamples = 1;
+            activeGuardBandPixels = 0;
+            RenderingQualityReady = false;
+            Debug.LogError("[ImageController] Rendering quality setup FAILED. Original textures restored; DO NOT run an experiment. " + ex.Message, this);
         }
-
-        leftGuardTexture =
-            CreateGuardTexture(
-                originalLeftTexture,
-                "LeftEye_GuardBand"
-            );
-
-        rightGuardTexture =
-            CreateGuardTexture(
-                originalRightTexture,
-                "RightEye_GuardBand"
-            );
-
-        leftCamera.targetTexture =
-            leftGuardTexture;
-
-        rightCamera.targetTexture =
-            rightGuardTexture;
-
-        ApplyGuardBandSensorSize();
     }
 
-    private RenderTexture CreateGuardTexture(
-        RenderTexture source,
-        string textureName
-    )
+    private static RenderTextureDescriptor MakeGuardDescriptor(RenderTexture source, int scale, int guard, int samples)
     {
-        RenderTextureDescriptor descriptor =
-            source.descriptor;
+        long width = ((long)source.width + 2L * guard) * scale;
+        long height = (long)source.height * scale;
+        if (width <= 0 || height <= 0 || width > SystemInfo.maxTextureSize || height > SystemInfo.maxTextureSize)
+            throw new System.InvalidOperationException($"Requested texture {width}x{height} exceeds GPU maxTextureSize={SystemInfo.maxTextureSize}. Reduce SSAA or guard band.");
+        RenderTextureDescriptor descriptor = source.descriptor;
+        descriptor.width = (int)width;
+        descriptor.height = (int)height;
+        descriptor.msaaSamples = samples;
+        descriptor.bindMS = false; // resolve before sampling in the display shader
+        descriptor.useMipMap = false;
+        descriptor.autoGenerateMips = false;
+        descriptor.mipCount = 1;
+        descriptor.useDynamicScale = false;
+        descriptor.enableRandomWrite = false;
+        descriptor.memoryless = RenderTextureMemoryless.None;
+        return descriptor;
+    }
 
-        int visibleWidth =
-            source.width;
-
-        descriptor.width =
-            visibleWidth +
-            guardBandPixels * 2;
-
-        descriptor.height =
-            source.height;
-
-        RenderTexture texture =
-            new RenderTexture(
-                descriptor
-            );
-
-        texture.name =
-            textureName;
-
-        texture.filterMode =
-            FilterMode.Bilinear;
-
-        texture.wrapMode =
-            TextureWrapMode.Clamp;
-
-        texture.Create();
-
-        return texture;
+    private RenderTexture CreateGuardTexture(RenderTextureDescriptor descriptor, string textureName)
+    {
+        RenderTexture texture = new RenderTexture(descriptor);
+        texture.name = textureName;
+        texture.filterMode = FilterMode.Bilinear;
+        texture.wrapMode = TextureWrapMode.Clamp;
+        try
+        {
+            if (!texture.Create() || !texture.IsCreated())
+                throw new System.InvalidOperationException("RenderTexture.Create failed: " + textureName);
+            return texture;
+        }
+        catch
+        {
+            texture.Release();
+            Destroy(texture);
+            throw;
+        }
     }
 
 
@@ -767,7 +1095,7 @@ public class ImageController : MonoBehaviour
 
         float guardWidth =
             visibleWidth +
-            guardBandPixels * 2.0f;
+            activeGuardBandPixels * 2.0f;
 
         return
             guardWidth /
@@ -781,54 +1109,130 @@ public class ImageController : MonoBehaviour
 
     private void ApplyTexturesToMaterials()
     {
-        if (leftMaterial != null &&
-            leftGuardTexture != null)
-        {
-            leftMaterial.SetTexture(
-                MainTextureProperty,
-                leftGuardTexture
-            );
-        }
+        RenderTexture left = leftGuardTexture != null ? leftGuardTexture : originalLeftTexture;
+        RenderTexture right = rightGuardTexture != null ? rightGuardTexture : originalRightTexture;
+        BindOutput(leftMaterial, leftOutputRawImage, left, true);
+        BindOutput(rightMaterial, rightOutputRawImage, right, true);
+        BindOutput(leftPreviewMaterial, leftPreviewRawImage, left, supersamplePreview);
+        BindOutput(rightPreviewMaterial, rightPreviewRawImage, right, supersamplePreview);
+    }
 
-        if (rightMaterial != null &&
-            rightGuardTexture != null)
-        {
-            rightMaterial.SetTexture(
-                MainTextureProperty,
-                rightGuardTexture
-            );
-        }
+    // The geometry is static during each experiment. Only the horizontal UV
+    // determines the cylindrical ray/plane scale, so three float coefficients
+    // per horizontal sample are sufficient. Shift and fade remain live.
+    private void BuildCurvedUvLuts()
+    {
+        ReleaseCurvedUvLuts();
+        BuildCurvedUvLut(leftMaterial);
+        BuildCurvedUvLut(rightMaterial);
+        BuildCurvedUvLut(leftPreviewMaterial);
+        BuildCurvedUvLut(rightPreviewMaterial);
+    }
 
-        if (leftPreviewMaterial != null &&
-            leftGuardTexture != null)
+    private void BuildCurvedUvLut(Material material)
+    {
+        if (material == null || !material.HasProperty("_UseCurvedUvLut") ||
+            curvedUvLuts.ContainsKey(material)) return;
+        material.SetFloat("_UseCurvedUvLut", 0f);
+        if (!useCurvedUvLut || !material.HasProperty("_CurvedCorrection") ||
+            material.GetFloat("_CurvedCorrection") <= 0.5f) return;
+        if (!SystemInfo.SupportsTextureFormat(TextureFormat.RGBAFloat) || SystemInfo.maxTextureSize < 2)
         {
-            leftPreviewMaterial.SetTexture(
-                MainTextureProperty,
-                leftGuardTexture
-            );
+            Debug.LogWarning("[ImageController] Float LUT unavailable; using analytic curved correction.", this);
+            return;
         }
-
-        if (rightPreviewMaterial != null &&
-            rightGuardTexture != null)
+        int width = Mathf.Min(CurvedUvLutResolution, SystemInfo.maxTextureSize);
+        double radius = System.Math.Max(material.GetFloat("_CurveRadius"), 0.001);
+        double distance = System.Math.Max(material.GetFloat("_ViewingDistance"), 0.001);
+        double halfAngle = System.Math.Asin(System.Math.Max(0.0, System.Math.Min(0.999999,
+            material.GetFloat("_ChordWidth") / (2.0 * radius))));
+        double arcWidth = System.Math.Max(2.0 * radius * halfAngle, 0.001);
+        double h = material.GetFloat("_DisplayHeight");
+        if (h <= 0.0) h = arcWidth * (1440.0 / 3440.0);
+        double wp = material.GetFloat("_VirtualPlaneWidth");
+        if (wp <= 0.0) wp = arcWidth;
+        double hp = material.GetFloat("_VirtualPlaneHeight");
+        if (hp <= 0.0) hp = h;
+        double invWp = 1.0 / System.Math.Max(wp, 0.001);
+        double invHp = 1.0 / System.Math.Max(hp, 0.001);
+        double eyeX = material.GetFloat("_EyeOffsetX");
+        double eyeY = material.GetFloat("_EyeOffsetY");
+        Vector4 display = material.GetVector("_DisplayUVRect");
+        Vector4 plane = material.GetVector("_PlaneUVRect");
+        double denomX = System.Math.Max(plane.z, 0.000001);
+        double denomY = System.Math.Max(plane.w, 0.000001);
+        var pixels = new Color[width];
+        for (int i = 0; i < width; i++)
         {
-            rightPreviewMaterial.SetTexture(
-                MainTextureProperty,
-                rightGuardTexture
-            );
+            double u = (double)i / (width - 1);
+            double theta = (2.0 * (display.x + u * display.z) - 1.0) * halfAngle;
+            double xc = radius * System.Math.Sin(theta);
+            double zc = distance - radius + radius * System.Math.Cos(theta);
+            double t = distance / System.Math.Max(zc, 0.001);
+            double xp = eyeX + t * (xc - eyeX);
+            double x = (xp * invWp + 0.5 - plane.x) / denomX;
+            double ySlope = t * display.w * h * invHp / denomY;
+            double yIntercept = ((eyeY + t * ((display.y - 0.5) * h - eyeY)) * invHp + 0.5 - plane.y) / denomY;
+            pixels[i] = new Color((float)x, (float)ySlope, (float)yIntercept, 1f);
         }
-
-        if (leftPreviewRawImage != null &&
-            leftGuardTexture != null)
+        Texture2D lut = null;
+        try
         {
-            leftPreviewRawImage.texture =
-                leftGuardTexture;
+            lut = new Texture2D(width, 1, TextureFormat.RGBAFloat, false, true);
+            lut.name = material.name + "_CurvedUvLut";
+            lut.filterMode = FilterMode.Bilinear;
+            lut.wrapMode = TextureWrapMode.Clamp;
+            lut.SetPixels(pixels);
+            lut.Apply(false, true);
+            material.SetTexture("_CurvedUvLut", lut);
+            material.SetFloat("_CurvedUvLutSize", width);
+            material.SetFloat("_UseCurvedUvLut", 1f);
+            curvedUvLuts.Add(material, lut);
         }
-
-        if (rightPreviewRawImage != null &&
-            rightGuardTexture != null)
+        catch (System.Exception ex)
         {
-            rightPreviewRawImage.texture =
-                rightGuardTexture;
+            material.SetFloat("_UseCurvedUvLut", 0f);
+            material.SetTexture("_CurvedUvLut", null);
+            if (lut != null) Destroy(lut);
+            Debug.LogWarning("[ImageController] UV LUT failed; using analytic curved correction: " + ex.Message, this);
+        }
+    }
+
+    private void ReleaseCurvedUvLuts()
+    {
+        foreach (var entry in curvedUvLuts)
+        {
+            if (entry.Key != null && entry.Key.HasProperty("_UseCurvedUvLut"))
+            {
+                entry.Key.SetFloat("_UseCurvedUvLut", 0f);
+                entry.Key.SetTexture("_CurvedUvLut", null);
+            }
+            if (entry.Value != null) Destroy(entry.Value);
+        }
+        curvedUvLuts.Clear();
+    }
+
+    private void BindOutput(Material material, RawImage rawImage, RenderTexture texture, bool useOutputFilter)
+    {
+        if (material != null)
+        {
+            if (texture != null) material.SetTexture(MainTextureProperty, texture);
+            if (material.HasProperty(SupersamplingScaleProperty) && material.HasProperty(OutputFilterProperty))
+            {
+                material.SetFloat(SupersamplingScaleProperty, EffectiveSupersamplingScale);
+                material.SetFloat(OutputFilterProperty, useOutputFilter ? 1f : 0f);
+            }
+            else
+            {
+                RenderingQualityReady = false;
+                Debug.LogError("[ImageController] Assign the matching SSAA ImageController.shader to " + material.name + ". DO NOT run an experiment.", this);
+            }
+        }
+        // Explicit assignment prevents CanvasRenderer from sampling an old native RT.
+        if (rawImage != null)
+        {
+            if (material != null) rawImage.material = material;
+            rawImage.texture = texture;
         }
     }
 
@@ -879,7 +1283,7 @@ public class ImageController : MonoBehaviour
 
         material.SetInt(
             GuardBandPixelsProperty,
-            guardBandPixels
+            activeGuardBandPixels
         );
     }
 
@@ -923,7 +1327,7 @@ public class ImageController : MonoBehaviour
     private void ApplyImageShift()
     {
         bool shiftChanged = !shiftApplied || !appliedShift.Equals(shiftPixels);
-        bool guardChanged = !shiftApplied || appliedGuardBand != guardBandPixels;
+        bool guardChanged = !shiftApplied || appliedGuardBand != activeGuardBandPixels;
         if (!shiftChanged && !guardChanged) return;
 
         ApplyShiftToMaterial(leftMaterial, shiftPixels, shiftChanged, guardChanged);
@@ -932,7 +1336,7 @@ public class ImageController : MonoBehaviour
         ApplyShiftToMaterial(rightPreviewMaterial, -shiftPixels, shiftChanged, guardChanged);
 
         appliedShift = shiftPixels;
-        appliedGuardBand = guardBandPixels;
+        appliedGuardBand = activeGuardBandPixels;
         shiftApplied = true;
     }
 
@@ -940,7 +1344,7 @@ public class ImageController : MonoBehaviour
     {
         if (material == null) return;
         if (shiftChanged) material.SetFloat(ShiftPixelsProperty, shift);
-        if (guardChanged) material.SetInt(GuardBandPixelsProperty, guardBandPixels);
+        if (guardChanged) material.SetInt(GuardBandPixelsProperty, activeGuardBandPixels);
     }
 
 
@@ -1000,10 +1404,10 @@ public class ImageController : MonoBehaviour
     private void ApplyFocalLength()
     {
         if (focalApplied && appliedFocal.Equals(focalLength) &&
-            appliedFocalGuardBand == guardBandPixels) return;
+            appliedFocalGuardBand == activeGuardBandPixels) return;
         focalApplied = true;
         appliedFocal = focalLength;
-        appliedFocalGuardBand = guardBandPixels;
+        appliedFocalGuardBand = activeGuardBandPixels;
 
         if (leftCamera != null)
         {
@@ -1430,6 +1834,8 @@ public class ImageController : MonoBehaviour
 
             leftCamera.sensorSize =
                 originalLeftSensorSize;
+            leftCamera.allowMSAA = originalLeftAllowMsaa;
+            leftCamera.allowDynamicResolution = originalLeftAllowDynamicResolution;
         }
 
         if (rightCamera != null)
@@ -1439,6 +1845,8 @@ public class ImageController : MonoBehaviour
 
             rightCamera.sensorSize =
                 originalRightSensorSize;
+            rightCamera.allowMSAA = originalRightAllowMsaa;
+            rightCamera.allowDynamicResolution = originalRightAllowDynamicResolution;
         }
     }
 

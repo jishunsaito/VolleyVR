@@ -493,25 +493,10 @@ public class BallDisparityCalculator : MonoBehaviour
         // d_px = f_px * B/Z
         // =====================================================
 
-        int imageWidthPixels;
-
-        if (referenceCamera.targetTexture != null)
-        {
-            imageWidthPixels =
-                referenceCamera.targetTexture.width;
-        }
-        else
-        {
-            imageWidthPixels =
-                referenceCamera.pixelWidth;
-        }
-
-        float focalLengthPixels =
-            0.5f *
-            imageWidthPixels *
-            Mathf.Abs(
-                referenceCamera.projectionMatrix.m00
-            );
+        // Guard-band width is retained; internal SSAA multiplier is removed.
+        double imageWidthPixels = imageController.GetDisplayEquivalentImageWidth(referenceCamera);
+        float focalLengthPixels = (float)(0.5 * imageWidthPixels *
+            System.Math.Abs(referenceCamera.projectionMatrix.m00));
 
         result.disparityPixels =
             focalLengthPixels *
@@ -598,7 +583,7 @@ public class BallDisparityCalculator : MonoBehaviour
             !IsFinite(displayPixelPitchMm) || displayPixelPitchMm <= 0 ||
             !IsFinite(ViewingDistanceMm) || ViewingDistanceMm <= 0 || !IsFinite(IpdMm) || IpdMm <= 0)
             throw new System.InvalidOperationException("Invalid angular stimulus camera/display calibration.");
-        int width = referenceCamera.targetTexture != null ? referenceCamera.targetTexture.width : referenceCamera.pixelWidth;
+        double width = imageController.GetDisplayEquivalentImageWidth(referenceCamera);
         double k = 0.5 * width * System.Math.Abs(referenceCamera.projectionMatrix.m00)
             * imageController.baseline / unityUnitToMm;
         if (!IsFinite(k) || k <= 0)
@@ -790,92 +775,16 @@ public class BallDisparityCalculator : MonoBehaviour
     // Pixel Disparity -> Disparity Angle
     // =========================================================
 
-    private float DispPxToAngleDeg(
-        float disparityPixels
-    )
+    private float DispPxToAngleDeg(float disparityPixels)
     {
-        // Pixel disparity -> Display上の物理距離 [mm]
-        float disparityMm =
-            disparityPixels *
-            displayPixelPitchMm;
-
-
-        // Display center = (0, 0, 0)
-        // Viewer center  = (0, 0, -936)
-        // Left Eye  = (-IPD/2, 0, -936)
-        // Right Eye = (+IPD/2, 0, -936)
-
-        Vector3 leftEye =
-            new Vector3(
-                -IpdMm * 0.5f,
-                0.0f,
-                -ViewingDistanceMm
-            );
-
-        Vector3 rightEye =
-            new Vector3(
-                IpdMm * 0.5f,
-                0.0f,
-                -ViewingDistanceMm
-            );
-
-
-        // 左右画像上の対応点
-        Vector3 leftPoint =
-            new Vector3(
-                disparityMm * 0.5f,
-                0.0f,
-                0.0f
-            );
-
-        Vector3 rightPoint =
-            new Vector3(
-                -disparityMm * 0.5f,
-                0.0f,
-                0.0f
-            );
-
-        Vector3 midPoint =
-            Vector3.zero;
-
-
-        // 視差ありの場合の左右視線
-        Vector3 leftRayWithDisparity =
-            leftPoint -
-            leftEye;
-
-        Vector3 rightRayWithDisparity =
-            rightPoint -
-            rightEye;
-
-
-        // 視差0の場合の左右視線
-        Vector3 leftRayZeroDisparity =
-            midPoint -
-            leftEye;
-
-        Vector3 rightRayZeroDisparity =
-            midPoint -
-            rightEye;
-
-
-        // alpha : 視差ありの輻輳角
-        // beta  : 画面中心を見るときの輻輳角
-        // disparity angle = alpha - beta
-
-        float alpha =
-            Vector3.Angle(
-                leftRayWithDisparity,
-                rightRayWithDisparity
-            );
-
-        float beta =
-            Vector3.Angle(
-                leftRayZeroDisparity,
-                rightRayZeroDisparity
-            );
-
-        return
-            alpha - beta;
+        // Same centered-eye geometry as the original Vector3.Angle calculation.
+        // Double-precision atan avoids subtracting two low-precision acos results
+        // near the ZDP. Preserve legacy unsigned vergence outside the valid branch.
+        double halfVergence = System.Math.Atan(
+            (IpdMm + (double)disparityPixels * displayPixelPitchMm) /
+            (2.0 * ViewingDistanceMm));
+        double halfZeroVergence = System.Math.Atan(IpdMm / (2.0 * ViewingDistanceMm));
+        return (float)(2.0 * (System.Math.Abs(halfVergence) - halfZeroVergence) *
+            (180.0 / System.Math.PI));
     }
 }
