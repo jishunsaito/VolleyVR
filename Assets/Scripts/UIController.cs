@@ -23,6 +23,10 @@ public class UIController : MonoBehaviour
     [SerializeField]
     private DHITController dhitController;
 
+    [Tooltip("予備実験用。設定した場合は通常のDHITControllerより優先します。")]
+    [SerializeField]
+    private Perception_DHITController perceptionDhitController;
+
 
     // =========================================================
     // Play Selection / Start
@@ -131,6 +135,20 @@ public class UIController : MonoBehaviour
     [Tooltip("ON = Dynamic HIT、OFF = Static HIT")]
     [SerializeField]
     private Toggle dynamicShiftToggle;
+
+    // The perception controller takes precedence when assigned.
+    private bool HasDhitController =>
+        perceptionDhitController != null || dhitController != null;
+
+    private bool IsDhitDynamic =>
+        perceptionDhitController != null
+            ? perceptionDhitController.IsDynamic
+            : dhitController != null && dhitController.IsDynamic;
+
+    private bool CanToggleDhit =>
+        perceptionDhitController != null
+            ? perceptionDhitController.isActiveAndEnabled
+            : dhitController != null && dhitController.isActiveAndEnabled;
 
 
     // =========================================================
@@ -349,16 +367,19 @@ public class UIController : MonoBehaviour
         currentFps = dt > 0f ? 1f / dt : 0f;
         currentFrameTimeMs = dt * 1000f;
 
-        if (imageController == null || outputText == null ||
-            !outputText.isActiveAndEnabled) return;
+        if (imageController == null) return;
 
         float now = Time.unscaledTime;
         if (now >= nextOutputRefreshTime)
         {
             nextOutputRefreshTime = now + Mathf.Max(0.02f, outputRefreshInterval);
+
+            // External mode changes (Inspector, JSON load, experiment) are
+            // reflected even when Output Text is not assigned or visible.
+            RefreshDynamicShiftToggleFromController();
             UpdateOutputText();
         }
-        else
+        else if (outputText != null && outputText.isActiveAndEnabled)
         {
             // FPS only: reuse the cached camera/disparity information.
             RefreshPerformanceText();
@@ -788,8 +809,6 @@ public class UIController : MonoBehaviour
                 rallyController.ExperimentFadeEnabled
             );
         }
-
-        RefreshDynamicShiftToggleFromController();
     }
 
 
@@ -800,76 +819,66 @@ public class UIController : MonoBehaviour
     private void BindDynamicShiftToggle()
     {
         if (dynamicShiftToggle == null)
+            return; // Optional UI control.
+
+        if (perceptionDhitController != null && dhitController != null)
         {
             Debug.LogWarning(
-                "UIControllerにDynamic Shift Toggleが設定されていません。",
-                this
-            );
-
-            return;
+                "Both DHIT controllers are assigned. UI uses Perception_DHITController. " +
+                "Use only one active controller for the same ImageController.", this);
         }
 
-        if (dhitController == null)
-        {
-            Debug.LogWarning(
-                "UIControllerにDHITControllerが設定されていません。" +
-                "Dynamic Shift Toggleは使用できません。",
-                this
-            );
+        if (!HasDhitController)
+            Debug.LogWarning("UIController: assign a DHIT controller.", this);
 
-            dynamicShiftToggle.interactable =
-                false;
-
-            return;
-        }
-
-        dynamicShiftToggle.interactable =
-            true;
-
-        dynamicShiftToggle.SetIsOnWithoutNotify(
-            dhitController.IsDynamic
-        );
-
-        dynamicShiftToggle.onValueChanged.AddListener(
-            OnDynamicShiftToggleChanged
-        );
+        dynamicShiftToggle.onValueChanged.AddListener(OnDynamicShiftToggleChanged);
+        RefreshDynamicShiftToggleFromController();
     }
 
 
-    private void OnDynamicShiftToggleChanged(
-        bool enabled
-    )
+    private void OnDynamicShiftToggleChanged(bool enabled)
     {
-        if (dhitController == null)
+        SetDhitMode(enabled);
+    }
+
+
+    private void SetDhitMode(bool enabled)
+    {
+        if (!CanToggleDhit)
         {
+            RefreshDynamicShiftToggleFromController();
             return;
         }
 
-        dhitController.SetDynamicEnabled(
-            enabled
-        );
+        // Do not disable the component: OFF restores the existing static
+        // base shift through the controller's own mode transition.
+        if (IsDhitDynamic != enabled)
+        {
+            if (perceptionDhitController != null)
+                perceptionDhitController.SetDynamicEnabled(enabled);
+            else
+                dhitController.SetDynamicEnabled(enabled);
+        }
 
-        /*
-         * Dynamic ON/OFFを切り替えても、
-         * Shift UIにはFinal ShiftではなくBase Shiftを表示する。
-         */
+        RefreshDynamicShiftToggleFromController();
         RefreshShiftControlsFromController();
-
         UpdateOutputText();
     }
 
 
     private void RefreshDynamicShiftToggleFromController()
     {
-        if (dynamicShiftToggle == null ||
-            dhitController == null)
-        {
+        if (dynamicShiftToggle == null)
             return;
-        }
 
-        dynamicShiftToggle.SetIsOnWithoutNotify(
-            dhitController.IsDynamic
-        );
+        bool available = CanToggleDhit;
+        bool isDynamic = IsDhitDynamic;
+
+        if (dynamicShiftToggle.interactable != available)
+            dynamicShiftToggle.interactable = available;
+
+        if (dynamicShiftToggle.isOn != isDynamic)
+            dynamicShiftToggle.SetIsOnWithoutNotify(isDynamic);
     }
 
 
@@ -899,6 +908,9 @@ public class UIController : MonoBehaviour
 
     private float GetTotalBaseShiftPixels()
     {
+        if (perceptionDhitController != null)
+            return 2f * perceptionDhitController.BaseShiftPixels;
+
         if (dhitController != null)
         {
             return 2f * dhitController.BaseShiftPixels;
@@ -917,6 +929,12 @@ public class UIController : MonoBehaviour
         // Convert the UI total to the existing signed per-eye shift.
         // All disparity and DHIT computations retain their original units.
         float perEyeShift = value * 0.5f;
+        if (perceptionDhitController != null)
+        {
+            perceptionDhitController.SetBaseShiftPixels(perEyeShift);
+            return;
+        }
+
         if (dhitController != null)
         {
             dhitController.SetBaseShiftPixels(
@@ -1569,6 +1587,7 @@ public class UIController : MonoBehaviour
 
 
         RefreshRallyControlsFromController();
+        RefreshDynamicShiftToggleFromController();
 
 
         UpdateOutputText();
@@ -1960,13 +1979,15 @@ public class UIController : MonoBehaviour
             GetTotalBaseShiftPixels();
 
         float dynamicShiftPixels =
-            dhitController != null
-                ? 2f * dhitController.CurrentDynamicShiftPixels
-                : 0.0f;
+            perceptionDhitController != null
+                ? 2f * perceptionDhitController.CurrentDynamicShiftPixels
+                : dhitController != null
+                    ? 2f * dhitController.CurrentDynamicShiftPixels
+                    : 0.0f;
 
         string shiftMode =
-            dhitController != null
-                ? (dhitController.IsDynamic ? "Dynamic" : "Static")
+            HasDhitController
+                ? (IsDhitDynamic ? "Dynamic" : "Static")
                 : "Direct";
 
 
