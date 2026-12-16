@@ -11,6 +11,7 @@ using System.Text.RegularExpressions;
 using TMPro;
 using UnityEngine;
 using UnityEngine.InputSystem;
+using UnityEngine.InputSystem.Controls;
 using UnityEngine.UI;
 
 public class PreExperimentalController : MonoBehaviour
@@ -28,7 +29,7 @@ public class PreExperimentalController : MonoBehaviour
     [SerializeField] private UnityEditor.DefaultAsset stimulusFolder;
 #endif
     [SerializeField, HideInInspector] private List<TextAsset> packedStimulusJsons = new List<TextAsset>();
-    [Min(1)] [SerializeField] private int repeatCount = 1;
+    [Min(1)][SerializeField] private int repeatCount = 1;
 
     [Header("Result Save Folder")]
     [Tooltip("Absolute folder path on the experiment PC. If empty, use Result Directory or persistentDataPath/Results.")]
@@ -40,10 +41,10 @@ public class PreExperimentalController : MonoBehaviour
     [SerializeField, HideInInspector] private string packedResultDirectoryPath = "";
 
     [Header("Timing [sec]")]
-    [Min(0f)] [SerializeField] private float fadeInDuration = 0.2f;
-    [Min(0f)] [SerializeField] private float preMotionDelay = 0.5f;
-    [Min(0f)] [SerializeField] private float postMotionDelay = 0.2f;
-    [Min(0f)] [SerializeField] private float fadeOutDuration = 0.2f;
+    [Min(0f)][SerializeField] private float fadeInDuration = 0.2f;
+    [Min(0f)][SerializeField] private float preMotionDelay = 0.5f;
+    [Min(0f)][SerializeField] private float postMotionDelay = 0.2f;
+    [Min(0f)][SerializeField] private float fadeOutDuration = 0.2f;
 
     [Header("Panel Navigation")]
     [SerializeField] private GameObject mainPanel;
@@ -70,6 +71,9 @@ public class PreExperimentalController : MonoBehaviour
     public bool IsRunning { get; private set; }
     public bool IsResting { get; private set; }
     public string ResultPath { get; private set; }
+    public string CsvResultPath { get; private set; }
+    private int csvSavedCount;
+    private int excelSavedCount;
 
     private class Trial
     {
@@ -79,8 +83,9 @@ public class PreExperimentalController : MonoBehaviour
         public string CorrectAnswer => (data.targetStaticDisparityDeg ?? legacyOffsetCm ?? 0.0) > 0 ? "Near" : "Far";
         public bool dynamicCondition;
         public int repeat;
-        public int block; // 1: away/static, 2: away/dynamic, 3: approach/static, 4: approach/dynamic
-        public string motionDirection => block <= 2 ? "Near_To_Far" : "Far_To_Near";
+        public int block; // Presentation order (1..4), assigned after randomization.
+        public int conditionBlock; // 1: away/static, 2: away/dynamic, 3: approach/static, 4: approach/dynamic.
+        public string motionDirection => conditionBlock <= 2 ? "Near_To_Far" : "Far_To_Near";
     }
 
     private static readonly CultureInfo Invariant = CultureInfo.InvariantCulture;
@@ -226,16 +231,23 @@ public class PreExperimentalController : MonoBehaviour
             RefreshPackedStimulusJsonsEditor();
             RefreshResultDirectoryEditor();
 #endif
-            // Capture Static shift before resolving any angular endpoints; never use live Dynamic shift.
+            // Calibrate once before resolving all angular endpoints; preserve legacy
+            // coordinate stimuli's manually configured Static shift.
             initialDynamic = dhitController.IsDynamic;
-            baseShift = initialDynamic ? dhitController.BaseShiftPixels : imageController.ShiftPixels;
+            bool hasAngular = packedStimulusJsons != null &&
+                packedStimulusJsons.Any(a => a != null && StimulusController.IsAngularJson(a.text));
+            baseShift = hasAngular
+                ? StimulusController.CalibrateStaticReference(sphereController, dhitController)
+                : (initialDynamic ? dhitController.BaseShiftPixels : imageController.ShiftPixels);
             List<Trial> trials = CreateTrials();
             rows.Clear();
             DateTime now = DateTime.Now;
             sessionDate = now.ToString("yyyy-MM-dd HH:mm:ss zzz", Invariant);
             ResultPath = CreateResultPath(now);
-            // Check the destination before showing the first trial.
-            XlsxWriter.Write(ResultPath, ResultHeaders, rows);
+            CsvResultPath = Path.ChangeExtension(ResultPath, ".csv");
+            csvSavedCount = excelSavedCount = 0;
+            // Preflight the durable raw-data journal before presenting a trial.
+            WriteCsvJournal(CsvResultPath, false, rows);
 
             sessionMoveSpeed = sphereController.MoveSpeed;
             sessionRepeats = repeatCount;
@@ -332,10 +344,24 @@ public class PreExperimentalController : MonoBehaviour
             int firstBlock = away ? 0 : 2;
             for (int rep = 1; rep <= repeatCount; rep++)
             {
-                blocks[firstBlock].Add(new Trial { fileName = fileName, data = data, legacyOffsetCm = legacyOffsetCm,
-                    dynamicCondition = false, repeat = rep, block = firstBlock + 1 });
-                blocks[firstBlock + 1].Add(new Trial { fileName = fileName, data = data, legacyOffsetCm = legacyOffsetCm,
-                    dynamicCondition = true, repeat = rep, block = firstBlock + 2 });
+                blocks[firstBlock].Add(new Trial
+                {
+                    fileName = fileName,
+                    data = data,
+                    legacyOffsetCm = legacyOffsetCm,
+                    dynamicCondition = false,
+                    repeat = rep,
+                    conditionBlock = firstBlock + 1
+                });
+                blocks[firstBlock + 1].Add(new Trial
+                {
+                    fileName = fileName,
+                    data = data,
+                    legacyOffsetCm = legacyOffsetCm,
+                    dynamicCondition = true,
+                    repeat = rep,
+                    conditionBlock = firstBlock + 2
+                });
             }
         }
         if (blocks.Any(b => b.Count == 0))
@@ -343,16 +369,29 @@ public class PreExperimentalController : MonoBehaviour
         seed = BitConverter.ToInt32(Guid.NewGuid().ToByteArray(), 0) & int.MaxValue;
         var random = new System.Random(seed);
         var trials = new List<Trial>();
-        // Fixed block order; randomize only the stimuli/repetitions within each block.
-        foreach (List<Trial> block in blocks)
+        // Shuffle the four conditions independently of the trials inside each block.
+        int[] blockOrder = { 0, 1, 2, 3 };
+        for (int i = blockOrder.Length - 1; i > 0; i--)
         {
+            int j = random.Next(i + 1);
+            int swap = blockOrder[i]; blockOrder[i] = blockOrder[j]; blockOrder[j] = swap;
+        }
+        string[] descriptions = new string[blockOrder.Length];
+        for (int position = 0; position < blockOrder.Length; position++)
+        {
+            List<Trial> block = blocks[blockOrder[position]];
             for (int i = block.Count - 1; i > 0; i--)
             {
                 int j = random.Next(i + 1);
                 Trial swap = block[i]; block[i] = block[j]; block[j] = swap;
             }
+            foreach (Trial trial in block) trial.block = position + 1;
+            descriptions[position] = $"{position + 1}: {block[0].motionDirection} / {(block[0].dynamicCondition ? "Dynamic" : "Static")}";
             trials.AddRange(block);
         }
+        Debug.Log("[PreExperiment] Block order (seed " + seed + "): " + string.Join(" | ", descriptions), this);
+        Debug.Log("[PreExperiment] Packed JSONs (" + assets.Length + "): " +
+            string.Join(", ", assets.Select(a => a.name + ".json").OrderBy(n => n, StringComparer.Ordinal)), this);
         return trials;
     }
 
@@ -392,7 +431,7 @@ public class PreExperimentalController : MonoBehaviour
             int blockTotal = trials.Count(t => t.block == trial.block);
             int blockIndex = trials.Take(i + 1).Count(t => t.block == trial.block);
             progressText = $"<b>Block {trial.block} / 4</b>\n" +
-                $"Direction : {(trial.block <= 2 ? "Near To Far (Away)" : "Far To Near (Approach)")}\n" +
+                $"Direction : {(trial.motionDirection == "Near_To_Far" ? "Near To Far (Away)" : "Far To Near (Approach)")}\n" +
                 $"HIT : {(trial.dynamicCondition ? "Dynamic" : "Static")}\n" +
                 $"Block Trial : {blockIndex} / {blockTotal}\n" +
                 $"Total Trial : {i + 1} / {trials.Count}";
@@ -438,14 +477,32 @@ public class PreExperimentalController : MonoBehaviour
             SetStatus("Awaiting response (Up: Far / Down: Near)");
             float answerStart = Time.realtimeSinceStartup;
             string answer = null, device = null;
-            // Ignore a held direction from before the response phase.
-            while (AnyDirectionHeld()) yield return null;
-            while (!TryReadAnswer(out answer, out device)) yield return null;
+            // Ignore only individual controls held before response begins.
+            // A stuck or held direction on one device must not block another device.
+            var heldAtEntry = new HashSet<ButtonControl>();
+            foreach (bool far in new[] { true, false })
+                foreach (ButtonControl button in AnswerButtons(far))
+                    if (button.isPressed) heldAtEntry.Add(button);
+            Debug.Log($"[PreExperiment] Trial {i + 1}: response ready. " +
+                "Entry-held controls: " + DescribeControls(heldAtEntry), this);
+            bool warned = false;
+            while (!TryReadAnswer(heldAtEntry, out answer, out device))
+            {
+                if (!warned && Time.realtimeSinceStartup - answerStart >= 15f)
+                {
+                    warned = true;
+                    Debug.LogWarning($"[PreExperiment] Trial {i + 1}: still waiting for a response. " +
+                        "Entry-held controls: " + DescribeControls(heldAtEntry) +
+                        ". Connected devices: " + string.Join(", ", InputSystem.devices.Select(d => d.displayName)), this);
+                }
+                yield return null;
+            }
             float reactionTime = Time.realtimeSinceStartup - answerStart;
             SetStatus($"Trial {i + 1}/{trials.Count}: saving");
             AddResult(i + 1, trials.Count, trial, answer, device, reactionTime, initialShift);
-            // Replace the XLSX after every response. Stop on I/O failure rather than silently lose data.
-            XlsxWriter.Write(ResultPath, ResultHeaders, rows);
+            // Append and flush the raw data after each response. Excel is only
+            // a snapshot; a locked XLSX must not interrupt the experiment.
+            SaveResponseJournal();
             string correctAnswer = trial.CorrectAnswer;
             lastAnswerText = $"<b>Last Response - Trial {i + 1}</b>\n" +
                 $"Block : {trial.block}\n" +
@@ -461,6 +518,10 @@ public class PreExperimentalController : MonoBehaviour
             // Rest after blocks 1–3 only. The fourth block ends with Finish.
             if (i + 1 < trials.Count && trials[i + 1].block != trial.block)
             {
+                // The completed block is already durable in the CSV journal.
+                // Export an Excel checkpoint before showing the rest screen.
+                // Any XLSX error is handled inside the export method.
+                TrySaveExcelSnapshot();
                 IEnumerator rest = WaitForBlockResume(trial.block);
                 while (rest.MoveNext()) yield return rest.Current;
             }
@@ -472,37 +533,71 @@ public class PreExperimentalController : MonoBehaviour
         IsResting = true;
         imageController.SetFadeAmount(1f);
         SetParticipantMessage("Rest", true);
-        SetStatus($"Rest | Block {completedBlock}/4 complete | Enter / A to continue");
+        SetStatus($"Rest | Block {completedBlock}/4 complete | Enter / A / B / Start to continue" +
+            $"\nCSV saved: {csvSavedCount}/{rows.Count} | Excel exported: {excelSavedCount}/{rows.Count}" +
+            (excelSavedCount < rows.Count ? "\nExcel checkpoint incomplete — CSV saved; continuing is safe." : ""));
 
-        // Present Rest for at least a frame and require a fresh press.
-        yield return null;
-        while (AnyResumeHeld()) yield return null;
-        // Ignore any press/release that happened during the release gate.
-        yield return null;
-        while (!ResumePressedThisFrame()) yield return null;
+        // Ignore only controls already down when rest begins, not every other
+        // control. No extra blind frame after a button has been released.
+        var heldAtEntry = new HashSet<ButtonControl>();
+        foreach (ButtonControl button in ResumeButtons())
+            if (button.isPressed) heldAtEntry.Add(button);
 
+        var deviceLabels = new List<string>();
+        foreach (InputDevice device in InputSystem.devices)
+            deviceLabels.Add(device.displayName + " (" + device.layout + ")");
+        Debug.Log("[PreExperiment] Rest ready. Input devices: " + string.Join(", ", deviceLabels), this);
+
+        // Ensure the Rest screen is actually presented before accepting input.
+        yield return null;
+        ButtonControl resume = null;
+        while (resume == null)
+        {
+            foreach (ButtonControl button in ResumeButtons())
+            {
+                if (heldAtEntry.Contains(button))
+                {
+                    if (!button.isPressed) heldAtEntry.Remove(button);
+                    else continue;
+                    // Released an entry-held button: wait for the next press.
+                    continue;
+                }
+                // A held state is also accepted here if it started AFTER Rest
+                // began. This covers missed wasPressedThisFrame transitions.
+                if (button.wasPressedThisFrame || button.isPressed)
+                {
+                    resume = button;
+                    break;
+                }
+            }
+            if (resume == null) yield return null;
+        }
+
+        Debug.Log($"[PreExperiment] Rest resumed: {resume.device.displayName} / {resume.name}", this);
         SetParticipantMessage("Rest", false);
         IsResting = false;
         // Keep the screen black while the next trial is prepared.
         yield return null;
     }
 
-    private static bool AnyResumeHeld()
+    private static IEnumerable<ButtonControl> ResumeButtons()
     {
         Keyboard keyboard = Keyboard.current;
-        if (keyboard != null && (keyboard.enterKey.isPressed || keyboard.numpadEnterKey.isPressed)) return true;
+        if (keyboard != null)
+        {
+            yield return keyboard.enterKey;
+            yield return keyboard.numpadEnterKey;
+        }
         foreach (Gamepad pad in Gamepad.all)
-            if (pad.buttonSouth.isPressed) return true;
-        return false;
-    }
-
-    private static bool ResumePressedThisFrame()
-    {
-        Keyboard keyboard = Keyboard.current;
-        if (keyboard != null && (keyboard.enterKey.wasPressedThisFrame || keyboard.numpadEnterKey.wasPressedThisFrame)) return true;
-        foreach (Gamepad pad in Gamepad.all)
-            if (pad.buttonSouth.wasPressedThisFrame) return true;
-        return false;
+        {
+            yield return pad.buttonSouth; // Xbox A / PlayStation Cross
+            yield return pad.buttonEast;  // Nintendo A / Xbox B (fallback)
+            yield return pad.startButton; // Additional fallback
+        }
+        // Some generic HID controllers are reported as Joystick, not Gamepad.
+        foreach (InputDevice device in InputSystem.devices)
+            if (device is Joystick joystick && joystick.trigger != null)
+                yield return joystick.trigger;
     }
 
     private IEnumerator FadeTo(float target, float duration)
@@ -532,31 +627,56 @@ public class PreExperimentalController : MonoBehaviour
 
     private void OnPlaybackCancelled() { if (IsRunning) cancelled = true; }
 
-    private static bool AnyDirectionHeld()
+    private static IEnumerable<ButtonControl> AnswerButtons(bool far)
     {
-        Keyboard k = Keyboard.current;
-        if (k != null && (k.upArrowKey.isPressed || k.downArrowKey.isPressed)) return true;
+        Keyboard keyboard = Keyboard.current;
+        if (keyboard != null)
+            yield return far ? keyboard.upArrowKey : keyboard.downArrowKey;
         foreach (Gamepad pad in Gamepad.all)
-            if (pad.dpad.up.isPressed || pad.dpad.down.isPressed) return true;
-        return false;
+            yield return far ? pad.dpad.up : pad.dpad.down;
     }
 
-    private static bool TryReadAnswer(out string answer, out string device)
+    private static string DescribeControls(IEnumerable<ButtonControl> controls)
     {
-        Keyboard k = Keyboard.current;
-        bool ku = k != null && k.upArrowKey.wasPressedThisFrame;
-        bool kd = k != null && k.downArrowKey.wasPressedThisFrame;
-        bool gu = false, gd = false;
-        foreach (Gamepad pad in Gamepad.all)
+        return string.Join(", ", controls.Select(b => b.device.displayName + "/" + b.name));
+    }
+
+    private static bool IsNewAnswerPress(ButtonControl button, HashSet<ButtonControl> heldAtEntry)
+    {
+        if (heldAtEntry.Contains(button))
         {
-            gu |= pad.dpad.up.wasPressedThisFrame;
-            gd |= pad.dpad.down.wasPressedThisFrame;
+            // The original held press is never counted. Re-arm on release.
+            if (!button.isPressed) heldAtEntry.Remove(button);
+            return false;
         }
-        bool far = ku || gu, near = kd || gd;
+        // Held-state fallback covers missed single-frame press transitions.
+        return button.wasPressedThisFrame || button.isPressed;
+    }
+
+    private static bool TryReadAnswer(HashSet<ButtonControl> heldAtEntry,
+        out string answer, out string device)
+    {
+        ButtonControl up = null, down = null;
+        foreach (ButtonControl button in AnswerButtons(true))
+            if (IsNewAnswerPress(button, heldAtEntry) && up == null) up = button;
+        foreach (ButtonControl button in AnswerButtons(false))
+            if (IsNewAnswerPress(button, heldAtEntry) && down == null) down = button;
+
         answer = null; device = null;
-        if (far == near) return false; // both or neither: no answer
-        answer = far ? "Far" : "Near";
-        device = far ? (ku ? "Keyboard" : "Gamepad") : (kd ? "Keyboard" : "Gamepad");
+        if ((up != null) == (down != null))
+        {
+            // Ambiguous simultaneous answers: require a fresh press.
+            if (up != null)
+            {
+                foreach (bool far in new[] { true, false })
+                    foreach (ButtonControl button in AnswerButtons(far))
+                        if (button.isPressed) heldAtEntry.Add(button);
+            }
+            return false;
+        }
+        ButtonControl selected = up ?? down;
+        answer = up != null ? "Far" : "Near";
+        device = selected.device is Keyboard ? "Keyboard" : "Gamepad";
         return true;
     }
 
@@ -616,8 +736,19 @@ public class PreExperimentalController : MonoBehaviour
             dhitController.EndTrial();
         }
         UnlockManualControls();
-        SetFinishVisible(completed);
-        SetStatus(message + (string.IsNullOrEmpty(ResultPath) ? "" : "\n" + ResultPath));
+        if (rows.Count > 0 && excelSavedCount != rows.Count) TrySaveExcelSnapshot();
+        if (completed) SetFinishVisible(true);
+        else
+        {
+            SetParticipantMessage("Stopped", true);
+            Debug.LogError("[PreExperiment] Session stopped: " + message + "\n" +
+                progressText + "\n" + completedText, this);
+        }
+        SetStatus((completed ? "" : "Stopped — ") + message +
+            $"\nCSV: {csvSavedCount}/{rows.Count} responses saved" +
+            (string.IsNullOrEmpty(CsvResultPath) ? "" : "\n" + CsvResultPath) +
+            $"\nExcel: {excelSavedCount}/{rows.Count} responses exported" +
+            (excelSavedCount == 0 || string.IsNullOrEmpty(ResultPath) ? "" : "\n" + ResultPath));
     }
 
     private void SetFinishVisible(bool visible) => SetParticipantMessage("Finish", visible);
@@ -661,7 +792,8 @@ public class PreExperimentalController : MonoBehaviour
         Directory.CreateDirectory(directory);
         string name = $"Result_{SafeName(participantId)}_{age}_{SafeName(gender)}_{now:yyyyMMdd_HHmmss}";
         string path = Path.Combine(directory, name + ".xlsx");
-        for (int n = 2; File.Exists(path); n++) path = Path.Combine(directory, name + "_" + n + ".xlsx");
+        for (int n = 2; File.Exists(path) || File.Exists(Path.ChangeExtension(path, ".csv")); n++)
+            path = Path.Combine(directory, name + "_" + n + ".xlsx");
         return path;
     }
 
@@ -679,8 +811,104 @@ public class PreExperimentalController : MonoBehaviour
         "PostMotionDelay_s", "FadeOut_s", "AnsweredAt",
         "TargetStaticAbsoluteDisparity_deg", "CalculatedStaticRelativeDisparity_deg", "EndpointRelativeDisparity_deg",
         "RelativeDisparity_px", "EndpointReferenceDisparity_deg", "EndpointComparisonDisparity_deg", "BaseShift_px",
-        "StaticReferenceDisparity_deg", "StaticComparisonDisparity_deg"
+        "StaticReferenceDisparity_deg", "StaticComparisonDisparity_deg", "ConditionBlockID"
     };
+
+    // A CSV is the primary record. Each completed response is persisted
+    // independently, with an alternate full journal if the original is locked.
+    private void SaveResponseJournal()
+    {
+        try
+        {
+            WriteCsvJournal(CsvResultPath, true, new[] { rows[rows.Count - 1] });
+            csvSavedCount = rows.Count;
+            return;
+        }
+        catch (Exception first) when (first is IOException || first is UnauthorizedAccessException)
+        {
+            Debug.LogWarning("[PreExperiment] CSV append failed; recovering all responses: " + first, this);
+            string filename = Path.GetFileNameWithoutExtension(CsvResultPath) +
+                "_recovery_" + Guid.NewGuid().ToString("N").Substring(0, 8) + ".csv";
+            Exception last = first;
+            foreach (string directory in new[] { Path.GetDirectoryName(CsvResultPath),
+                Path.Combine(Application.persistentDataPath, "Results") }.Distinct())
+            {
+                try
+                {
+                    Directory.CreateDirectory(directory);
+                    string replacement = Path.Combine(directory, filename);
+                    WriteCsvJournal(replacement, false, rows);
+                    CsvResultPath = replacement;
+                    csvSavedCount = rows.Count;
+                    Debug.LogWarning("[PreExperiment] All responses recovered to: " + replacement, this);
+                    return;
+                }
+                catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+                {
+                    last = ex;
+                    Debug.LogWarning("[PreExperiment] CSV recovery failed: " + ex, this);
+                }
+            }
+            // Stop only if the response cannot be made durable. The finish
+            // handler still attempts an Excel snapshot of every in-memory row.
+            throw new IOException("Cannot persist response CSV in either result directory.", last);
+        }
+    }
+
+    private static void WriteCsvJournal(string path, bool append, IEnumerable<object[]> records)
+    {
+        using (var stream = new FileStream(path, append ? FileMode.Append : FileMode.CreateNew,
+            FileAccess.Write, FileShare.Read))
+        {
+            if (append && stream.Length == 0)
+                throw new IOException("CSV journal is empty or missing: " + path);
+            using (var writer = new StreamWriter(stream, new UTF8Encoding(!append), 4096, true))
+            {
+                if (!append) writer.WriteLine(string.Join(",", ResultHeaders.Select(x => CsvField(x))));
+                foreach (object[] row in records)
+                {
+                    if (row.Length != ResultHeaders.Length)
+                        throw new InvalidDataException("Result row length mismatch.");
+                    writer.WriteLine(string.Join(",", row.Select(CsvField)));
+                }
+                writer.Flush();
+            }
+            stream.Flush(true);
+        }
+    }
+
+    private static string CsvField(object value)
+    {
+        if (value == null) return "";
+        if (value is double d && (double.IsNaN(d) || double.IsInfinity(d))) return "";
+        if (value is float f && (float.IsNaN(f) || float.IsInfinity(f))) return "";
+        string text = value is double dd ? dd.ToString("R", Invariant) :
+            value is float ff ? ff.ToString("R", Invariant) :
+            value is IFormattable formattable
+                ? formattable.ToString(null, Invariant) : value.ToString();
+        return "\"" + text.Replace("\"", "\"\"") + "\"";
+    }
+
+    private void TrySaveExcelSnapshot()
+    {
+        if (rows.Count == 0 || excelSavedCount == rows.Count) return;
+        try
+        {
+            string previousPath = ResultPath;
+            ResultPath = XlsxWriter.Write(ResultPath, ResultHeaders, rows);
+            excelSavedCount = rows.Count;
+            if (previousPath != ResultPath)
+                Debug.LogWarning("[PreExperiment] Original XLSX could not be replaced; saved to: " + ResultPath, this);
+            else Debug.Log("[PreExperiment] Excel snapshot saved: " + ResultPath, this);
+        }
+        catch (Exception ex)
+        {
+            // The CSV already contains each durable response. No spreadsheet
+            // export error should block a trial or a rest screen.
+            Debug.LogWarning("[PreExperiment] Excel snapshot failed. CSV journal: " +
+                CsvResultPath + "\n" + ex, this);
+        }
+    }
 
     private static bool TryGetOffset(string fileName, out double cm)
     {
@@ -724,7 +952,7 @@ public class PreExperimentalController : MonoBehaviour
             s.x, s.y, s.z, e.x, e.y, e.z, sessionMoveSpeed, sphereController.ActualMovementSeconds,
             initialShift, endpointShift, fadeInDuration, preMotionDelay, postMotionDelay, fadeOutDuration,
             DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff zzz", Invariant),
-            trial.data.targetStaticDisparityDeg, staticRelative, endpointRelative, relativePx, refAngle, compAngle, baseShift, staticReference, staticComparison });
+            trial.data.targetStaticDisparityDeg, staticRelative, endpointRelative, relativePx, refAngle, compAngle, baseShift, staticReference, staticComparison, trial.conditionBlock });
     }
 
 #if UNITY_EDITOR
@@ -778,7 +1006,7 @@ public class PreExperimentalController : MonoBehaviour
         private const string ContentNs = "http://schemas.openxmlformats.org/package/2006/content-types";
         private static readonly CultureInfo Invariant = CultureInfo.InvariantCulture;
 
-        public static void Write(string path, string[] headers, IList<object[]> rows)
+        public static string Write(string path, string[] headers, IList<object[]> rows)
         {
             if (headers == null || headers.Length == 0 || headers.Length > 16384 || rows.Count >= 1048576)
                 throw new ArgumentException("Excel sheet dimensions are invalid.");
@@ -858,9 +1086,25 @@ public class PreExperimentalController : MonoBehaviour
                 // Keep the last complete workbook until its replacement is ready.
                 if (File.Exists(path)) File.Replace(temp, path, null);
                 else File.Move(temp, path);
+                return path;
             }
             catch (Exception e)
             {
+                // Sharing violations, including a workbook opened in Excel,
+                // must not discard a complete newly generated workbook.
+                if (archiveComplete && File.Exists(temp))
+                {
+                    string alternative = Path.Combine(Path.GetDirectoryName(path),
+                        Path.GetFileNameWithoutExtension(path) + "_recovery_" +
+                        Guid.NewGuid().ToString("N").Substring(0, 8) + ".xlsx");
+                    try
+                    {
+                        File.Move(temp, alternative);
+                        return alternative;
+                    }
+                    catch (IOException) { }
+                    catch (UnauthorizedAccessException) { }
+                }
                 if (!archiveComplete && File.Exists(temp))
                 {
                     try { File.Delete(temp); } catch { }

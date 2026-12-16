@@ -66,7 +66,7 @@ Material:
     - _GuardBandPixelsY: 0
     - _MirrorX: 1
     - _PreviewMode: 0
-    - _ShiftPixels: -81
+    - _ShiftPixels: -70.161476
     - _SupersampleOutput: 1
     - _SupersamplingScale: 3
     - _UseCurvedUvLut: 0

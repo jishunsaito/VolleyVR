@@ -67,7 +67,11 @@ public class SphereController : MonoBehaviour
         double actualRelative = disparityCalculator.AngularDisparityDeg(
             disparityCalculator.AngularRawDisparityPixels(end), staticShiftPx) - referenceAngle;
         if (staticAngleDeg != 0 && Math.Sign(actualRelative) != Math.Sign(staticAngleDeg))
-            throw new InvalidOperationException("Requested absolute angle does not match the actual Near/Far relation. Recalibrate the Static ZDP.");
+            throw new InvalidOperationException(
+                $"Requested absolute angle {staticAngleDeg:F8} deg does not match actual Near/Far relation. " +
+                $"Static reference={referenceAngle:F8} deg, relative={actualRelative:F8} deg, " +
+                $"current base (per eye)={staticShiftPx:F8} px, recommended UI total={referenceRaw:F8} px. " +
+                "Recalibrate the Static ZDP.");
         double startRaw = disparityCalculator.AngularRawDisparityPixels(start);
         double endRaw = disparityCalculator.AngularRawDisparityPixels(end);
         if (CameraDepth(start) <= 0 || CameraDepth(end) <= 0 ||
@@ -82,6 +86,7 @@ public class SphereController : MonoBehaviour
     public event Action EndpointReached;
     public event Action PlaybackFinished;
     public event Action PlaybackCancelled;
+    public event Action ManualResetRequested;
     public Transform StartPoint => startPoint;
     public Transform EndPoint => endPoint;
     public Transform StereoCamera => stereoCamera;
@@ -127,10 +132,23 @@ public class SphereController : MonoBehaviour
 
     private void Update()
     {
-        if (ManualKeyboardEnabled && Keyboard.current != null && Keyboard.current.pKey.wasPressedThisFrame)
+        Keyboard keyboard = Keyboard.current;
+        if (ManualKeyboardEnabled && keyboard != null && !IsEditingInputField())
         {
-            Restart();
-            return;
+            if (keyboard.enterKey.wasPressedThisFrame || keyboard.numpadEnterKey.wasPressedThisFrame)
+            {
+                // Enter is exclusively the manual reset key outside text editing.
+                // Clear selected UI buttons before EventSystem processes Submit.
+                var eventSystem = UnityEngine.EventSystems.EventSystem.current;
+                if (eventSystem != null) eventSystem.SetSelectedGameObject(null);
+                ResetManualPreview();
+                return;
+            }
+            if (keyboard.pKey.wasPressedThisFrame)
+            {
+                Restart();
+                return;
+            }
         }
         if (!IsMoving || Time.deltaTime <= 0f) return;
 
@@ -145,6 +163,27 @@ public class SphereController : MonoBehaviour
         // Keep position, visibility and the compensated endpoint scale.
         EndpointReached?.Invoke();
         PlaybackFinished?.Invoke();
+    }
+
+    private static bool IsEditingInputField()
+    {
+        var system = UnityEngine.EventSystems.EventSystem.current;
+        var selected = system != null ? system.currentSelectedGameObject : null;
+        if (selected == null) return false;
+        var tmp = selected.GetComponentInParent<TMPro.TMP_InputField>();
+        if (tmp != null && tmp.isFocused) return true;
+        var legacy = selected.GetComponentInParent<UnityEngine.UI.InputField>();
+        return legacy != null && legacy.isFocused;
+    }
+
+    // Do not clear manualTrajectoryBlocked: a failed JSON still requires a valid load.
+    public void ResetManualPreview()
+    {
+        if (!ManualKeyboardEnabled) return;
+        ResetSphere();
+        scaleCompensationActive = true;
+        ApplyApparentSize();
+        ManualResetRequested?.Invoke();
     }
 
     private void LateUpdate()

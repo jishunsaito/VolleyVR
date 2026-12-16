@@ -46,6 +46,11 @@ public class Perception_DHITController : MonoBehaviour
     [SerializeField] private float currentAdditionalDisparityAngleVelocityDegPerSec;
     [SerializeField] private float targetPoleDisparityAngleDeg;
     [SerializeField] private string status = "Not initialized";
+    [Tooltip("初期値が目標Poleの外側にあり、意図した視差方向と逆に移動する場合はON")]
+    [SerializeField] private bool shiftDirectionOpposesIntended;
+    [SerializeField] private float remainingShiftPixels;
+    [SerializeField] private float remainingShiftTimeSec;
+    [SerializeField] private bool externalShiftChanged;
 
     private bool initialized;
     private bool observedDynamicMode;
@@ -87,6 +92,13 @@ public class Perception_DHITController : MonoBehaviour
         status = dhitEnabled ? "Dynamic: waiting for motion" : "Static: manual UI enabled";
     }
 
+    private void Start()
+    {
+        // Apply the Inspector's initial value again after Awake initialization.
+        ApplyShift(baseShiftPixels);
+        targetShiftPixels = currentShiftPixels;
+    }
+
     // The existing calculator updates its results in Update().
     private void LateUpdate()
     {
@@ -113,6 +125,7 @@ public class Perception_DHITController : MonoBehaviour
             return;
         }
 
+        externalShiftChanged = Mathf.Abs(imageController.shiftPixels - currentShiftPixels) > 0.0001f;
         currentShiftPixels = imageController.shiftPixels;
         if (!trialActive)
         {
@@ -148,10 +161,12 @@ public class Perception_DHITController : MonoBehaviour
             currentTargetPole = TargetPole.Far;
         else if (currentDepthVelocityMps > depthVelocityDeadZoneMps)
             currentTargetPole = TargetPole.Near;
-        else
+        // Once a direction has been detected, keep moving toward its pole
+        // even on frames with zero depth velocity. Stop at zero disparity.
+        // If the ball reverses direction, select the opposite pole.
+        if (currentTargetPole == TargetPole.None)
         {
-            // Keep the last target, but do not shift while depth motion stops.
-            status = "Dynamic: depth motion paused";
+            status = "Dynamic: waiting for motion";
             return;
         }
 
@@ -176,18 +191,20 @@ public class Perception_DHITController : MonoBehaviour
         }
         targetPoleDisparityAngleDeg = DispPxToAngleDeg(residualPx);
 
+        // The target's zero disparity takes priority over the initial shift.
+        // If the starting shift is outside the pole interval, these two
+        // requirements (target zero, intended sign) can conflict. Report it
+        // in the Inspector instead of silently blocking all movement.
+        shiftDirectionOpposesIntended =
+            (currentTargetPole == TargetPole.Far && currentShiftPixels < targetShiftPixels) ||
+            (currentTargetPole == TargetPole.Near && currentShiftPixels > targetShiftPixels);
+        remainingShiftPixels = targetShiftPixels - currentShiftPixels;
+        remainingShiftTimeSec = disparityAngleSpeedDegPerSec > 0f
+            ? Mathf.Abs(targetPoleDisparityAngleDeg) / disparityAngleSpeedDegPerSec : 0f;
+
         if (currentShiftPixels == targetShiftPixels)
         {
             status = "Dynamic: target reached";
-            return;
-        }
-
-        // If manual initial shift is already beyond the selected pole,
-        // do not move backwards against the intended disparity direction.
-        if ((currentTargetPole == TargetPole.Far && currentShiftPixels < targetShiftPixels) ||
-            (currentTargetPole == TargetPole.Near && currentShiftPixels > targetShiftPixels))
-        {
-            status = "Dynamic: initial shift is beyond target pole";
             return;
         }
 
@@ -220,8 +237,15 @@ public class Perception_DHITController : MonoBehaviour
         currentDhitVelocityPxPerSec = (currentShiftPixels - beforeShift) / dt;
         currentAdditionalDisparityAngleVelocityDegPerSec =
             (targetPoleDisparityAngleDeg - beforeAngle) / dt;
+        remainingShiftPixels = targetShiftPixels - currentShiftPixels;
+        remainingShiftTimeSec = Mathf.Abs(targetPoleDisparityAngleDeg) / disparityAngleSpeedDegPerSec;
         status = currentShiftPixels == targetShiftPixels
-            ? "Dynamic: target reached" : "Dynamic: shifting toward " + currentTargetPole;
+            ? "Dynamic: target reached"
+            : Mathf.Abs(currentShiftPixels - beforeShift) < 0.000001f
+                ? "Dynamic: shift not applied (check ImageController)"
+                : shiftDirectionOpposesIntended
+                    ? "Dynamic: shifting toward " + currentTargetPole + " (start outside target interval)"
+                    : "Dynamic: shifting toward " + currentTargetPole;
     }
 
     // UI Toggle.onValueChanged(bool)
@@ -288,6 +312,18 @@ public class Perception_DHITController : MonoBehaviour
         ApplyShift(baseShiftPixels);
         targetShiftPixels = currentShiftPixels;
         status = "Trial started";
+    }
+
+    // Manual reset / angular calibration: restore the base shift without changing
+    // the selected Static/Dynamic mode and without starting motion.
+    public void RestoreBaseShiftForPreview()
+    {
+        if (imageController == null)
+            throw new System.InvalidOperationException("ImageController is not assigned.");
+        trialActive = false;
+        ApplyShift(baseShiftPixels);
+        ResetMotionState();
+        status = "Preview: base shift restored";
     }
 
     // Freeze the final shift. The next BeginTrial restores the starting shift.
@@ -365,6 +401,10 @@ public class Perception_DHITController : MonoBehaviour
         currentTargetPole = TargetPole.None;
         targetShiftPixels = currentShiftPixels;
         targetPoleDisparityAngleDeg = 0f;
+        remainingShiftPixels = 0f;
+        remainingShiftTimeSec = 0f;
+        shiftDirectionOpposesIntended = false;
+        externalShiftChanged = false;
         ZeroVelocityReadouts();
     }
 }

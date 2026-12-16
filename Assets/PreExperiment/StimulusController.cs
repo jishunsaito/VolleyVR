@@ -46,6 +46,36 @@ public class StimulusController : MonoBehaviour
     private static bool HasField(string json, string field) =>
         Regex.IsMatch(json, "\"" + field + "\"\\s*:");
 
+    public static bool IsAngularJson(string json) =>
+        HasField(json, "direction") || HasField(json, "staticDisparityDeg") || HasField(json, "relativeDisparityDeg");
+
+    // Calibrate once at explicit load/apply/session start. Both conditions use the
+    // identical calibrated Static base, never the final shift from a Dynamic trial.
+    public static float CalibrateStaticReference(SphereController sphere, Perception_DHITController dhit)
+    {
+        if (sphere == null || sphere.DisparityCalculator == null || sphere.ReferenceSphere == null || dhit == null)
+            throw new InvalidOperationException("Assign SphereController, DisparityCalculator, Size Reference Sphere and Perception_DHITController.");
+        if (sphere.ReferenceSphere == sphere.transform || sphere.ReferenceSphere.IsChildOf(sphere.transform))
+            throw new InvalidOperationException("Size Reference Sphere must be a separate stationary object.");
+
+        var calc = sphere.DisparityCalculator;
+        double raw = calc.AngularRawDisparityPixels(sphere.ReferenceSphere.position);
+        double perEye = raw * 0.5;
+        if (double.IsNaN(perEye) || double.IsInfinity(perEye) || Math.Abs(perEye) > float.MaxValue)
+            throw new InvalidOperationException("Invalid static reference calibration.");
+
+        dhit.SetBaseShiftPixels((float)perEye);
+        dhit.RestoreBaseShiftForPreview();
+        float applied = dhit.BaseShiftPixels;
+        double residual = calc.AngularDisparityDeg(raw, applied);
+        if (Math.Abs(residual) > 0.00001 ||
+            Math.Abs(calc.AngularCurrentShiftPixels - (double)applied) > 0.0001)
+            throw new InvalidOperationException($"Static reference calibration failed: residual={residual:F8} deg. Check shared ImageController references.");
+
+        Debug.Log($"[Static ZDP calibration] Base (per eye)={applied:F6} px; UI total={2.0 * applied:F6} px; Reference={residual:F8} deg.", sphere);
+        return applied;
+    }
+
     // Shared by manual loading and the experiment. Do not use the final dynamic shift here.
     public static ResolvedStimulus ResolveJson(string json, SphereController sphere, double staticShiftPx)
     {
@@ -127,7 +157,8 @@ public class StimulusController : MonoBehaviour
         if (!CanOpenFileDialog()) return;
         try
         {
-            sphereController.ResolveAngularTrajectory(manualDirection, manualStaticDisparityDeg, GetStaticShift(),
+            double staticShift = CalibrateStaticReference(sphereController, dhitController);
+            sphereController.ResolveAngularTrajectory(manualDirection, manualStaticDisparityDeg, staticShift,
                 out Vector3 start, out Vector3 end);
             sphereController.ConfigureTrajectory(start, end, sphereController.MoveSpeed, sphereController.FadeDuration);
             stimulusId = manualDirection + "_" + manualStaticDisparityDeg.ToString("+0.########;-0.########;0", CultureInfo.InvariantCulture) + "deg";
@@ -213,6 +244,7 @@ public class StimulusController : MonoBehaviour
         sphereController.EndpointReached += OnEndpointReached;
         sphereController.PlaybackFinished += OnPlaybackFinished;
         sphereController.PlaybackCancelled += OnPlaybackCancelled;
+        sphereController.ManualResetRequested += OnManualResetRequested;
     }
 
     private void OnDisable()
@@ -224,6 +256,7 @@ public class StimulusController : MonoBehaviour
             sphereController.EndpointReached -= OnEndpointReached;
             sphereController.PlaybackFinished -= OnPlaybackFinished;
             sphereController.PlaybackCancelled -= OnPlaybackCancelled;
+            sphereController.ManualResetRequested -= OnManualResetRequested;
         }
         if (dhitController != null) dhitController.EndTrial();
     }
@@ -484,8 +517,8 @@ public class StimulusController : MonoBehaviour
             if (sphereController.IsMoving || sphereController.IsFading)
                 throw new InvalidOperationException("Stop manual playback before applying the selected stimulus.");
             string json = File.ReadAllText(path);
-            bool angular = HasField(json, "direction") || HasField(json, "staticDisparityDeg") || HasField(json, "relativeDisparityDeg");
-            double staticShift = angular ? GetStaticShift() : 0.0;
+            bool angular = IsAngularJson(json);
+            double staticShift = angular ? CalibrateStaticReference(sphereController, dhitController) : 0.0;
             ResolvedStimulus data = ResolveJson(json, sphereController, staticShift);
             sphereController.ConfigureTrajectory(data.startPosition, data.endPosition,
                 sphereController.MoveSpeed, sphereController.FadeDuration);
@@ -526,7 +559,27 @@ public class StimulusController : MonoBehaviour
     [ContextMenu("Stop Stimulus")]
     public void StopStimulus() { if (sphereController != null) sphereController.Stop(); }
     [ContextMenu("Reset Stimulus")]
-    public void ResetStimulus() { if (sphereController != null) sphereController.ResetSphere(); }
+    public void ResetStimulus()
+    {
+        if (sphereController != null && sphereController.ManualKeyboardEnabled)
+            sphereController.ResetManualPreview();
+    }
+
+    private void OnManualResetRequested()
+    {
+        try
+        {
+            if (dhitController != null) dhitController.RestoreBaseShiftForPreview();
+            RefreshPreview();
+            status = "Reset to start + Static Base Shift";
+            Debug.Log($"[StimulusController] {status}; Base (per eye)={GetStaticShift():F6} px.", this);
+        }
+        catch (Exception e)
+        {
+            status = "Reset failed: " + e.Message;
+            Debug.LogError(status, this);
+        }
+    }
 
     private void OnPlaybackStarted()
     {
