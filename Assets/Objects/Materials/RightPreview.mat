@@ -129,14 +129,14 @@ Material:
     - _PreviewMode: 1
     - _QueueOffset: 0
     - _ReceiveShadows: 1
-    - _ShiftPixels: -64.49441
+    - _ShiftPixels: -81
     - _Smoothness: 0.5
     - _SmoothnessTextureChannel: 0
     - _SpecularHighlights: 1
     - _SrcBlend: 1
     - _SrcBlendAlpha: 1
     - _SupersampleOutput: 0
-    - _SupersamplingScale: 4
+    - _SupersamplingScale: 3
     - _Surface: 0
     - _UseCurvedUvLut: 0
     - _UseStaticComposite: 0

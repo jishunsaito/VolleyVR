@@ -1042,7 +1042,7 @@ MonoBehaviour:
   m_EditorClassIdentifier: Assembly-CSharp::SphereController
   startPoint: {fileID: 1548521031}
   endPoint: {fileID: 1371771791}
-  moveSpeed: 2
+  moveSpeed: 2.5
   stereoCamera: {fileID: 1481926998}
   sizeReferenceSphere: {fileID: 2109721607}
   disparityCalculator: {fileID: 1910387835}
@@ -11451,6 +11451,65 @@ MonoBehaviour:
   m_EditorClassIdentifier: UnityEngine.UI::UnityEngine.UI.RectMask2D
   m_Padding: {x: -8, y: -5, z: -8, w: -5}
   m_Softness: {x: 0, y: 0}
+--- !u!1 &476559721
+GameObject:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  serializedVersion: 6
+  m_Component:
+  - component: {fileID: 476559723}
+  - component: {fileID: 476559722}
+  m_Layer: 0
+  m_Name: Depth
+  m_TagString: Untagged
+  m_Icon: {fileID: 0}
+  m_NavMeshLayer: 0
+  m_StaticEditorFlags: 0
+  m_IsActive: 0
+--- !u!114 &476559722
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 476559721}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: f3e98514a790dbf428d447fbb3125772, type: 3}
+  m_Name: 
+  m_EditorClassIdentifier: Assembly-CSharp::BackgroundDisparityViewer
+  imageController: {fileID: 2016694088}
+  leftCamera: {fileID: 1085836688}
+  rightCamera: {fileID: 1808996722}
+  nativeImageWidth: 3440
+  analysisWidth: 0
+  extraExcludedLayers:
+    serializedVersion: 2
+    m_Bits: 0
+  captureRendererIndex: -1
+  pixelPitchMm: 0.23734
+  viewingDistanceMm: 1000
+  ipdMm: 63
+  heatmapRangeDeg: 1
+  histogramRangeDeg: 2
+  windowScale: 1.8
+--- !u!4 &476559723
+Transform:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 476559721}
+  serializedVersion: 2
+  m_LocalRotation: {x: 0, y: 0, z: 0, w: 1}
+  m_LocalPosition: {x: 45.66118, y: 13.42326, z: -37.97097}
+  m_LocalScale: {x: 1, y: 1, z: 1}
+  m_ConstrainProportionsScale: 0
+  m_Children: []
+  m_Father: {fileID: 0}
+  m_LocalEulerAnglesHint: {x: 0, y: 0, z: 0}
 --- !u!1 &485581756
 GameObject:
   m_ObjectHideFlags: 0
@@ -49449,7 +49508,7 @@ MonoBehaviour:
   fadeAmount: 0
   shiftPixels: 0
   guardBandPixels: 200
-  supersampling: 4
+  supersampling: 3
   msaa: 1
   supersamplePreview: 0
   useCurvedUvLut: 1
@@ -53993,3 +54052,4 @@ SceneRoots:
   - {fileID: 2005695835}
   - {fileID: 1347313960}
   - {fileID: 93915058}
+  - {fileID: 476559723}

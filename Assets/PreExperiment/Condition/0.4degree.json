@@ -1,0 +1,13 @@
+{
+    "formatVersion": 1,
+    "savedAt": "2026-12-16 11:37:38",
+    "shiftPixels": 79.19850158691406,
+    "focalLength": 40.0,
+    "baseline": 968.0,
+    "stereoCameraPosition": {
+        "x": 0.0,
+        "y": 2.0,
+        "z": -24.194992065429689
+    },
+    "stereoCameraRotationX": 0.0
+}
