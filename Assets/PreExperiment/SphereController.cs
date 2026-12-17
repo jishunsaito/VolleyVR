@@ -15,6 +15,14 @@ public class SphereController : MonoBehaviour
     [SerializeField] private Transform stereoCamera;
     [Tooltip("Assign the stationary reference sphere for a common apparent size across trials.")]
     [SerializeField] private Transform sizeReferenceSphere;
+    [Tooltip("World Z of the reference sphere in the original size-calibration scene. Both sphere sizes are normalized to this fixed depth, NOT the current reference Z. Set to the original experiment's reference Z.")]
+    [SerializeField] private float sizeCalibrationWorldZ = -0.707f;
+
+    // Capture the reference's Inspector scale once, before any compensation.
+    // Every subsequent scale is calculated from this baseline, never from the last trial.
+    private Transform capturedReference;
+    private Vector3 uncompensatedReferenceScale;
+    public float SizeCalibrationWorldZ => sizeCalibrationWorldZ;
 
     [Header("Angular Stimulus Settings (world coordinates)")]
     [SerializeField] private BallDisparityCalculator disparityCalculator;
@@ -50,6 +58,7 @@ public class SphereController : MonoBehaviour
                 Vector3 position = sizeReferenceSphere.position;
                 position.z = fixedReferenceZBeforeMode.Value;
                 sizeReferenceSphere.position = position;
+                ApplyReferenceApparentSize();
             }
             fixedReferenceZBeforeMode = null;
         }
@@ -81,7 +90,14 @@ public class SphereController : MonoBehaviour
         ValidateReferencePosition(position);
         if (useDirectionSpecificReferenceZ && !fixedReferenceZBeforeMode.HasValue)
             fixedReferenceZBeforeMode = sizeReferenceSphere.position.z;
+        // Validate before moving the reference; an invalid size anchor cannot
+        // be used to present angular stimuli.
+        float anchorDepth = SizeCalibrationDepth(position);
+        if (!IsPositiveFinite(anchorDepth))
+            throw new InvalidOperationException("Size Calibration World Z is behind the camera or invalid.");
+        EnsureReferenceBaseScale();
         sizeReferenceSphere.position = position;
+        ApplyReferenceApparentSize();
     }
 
     private void ValidateReferencePosition(Vector3 position)
@@ -93,11 +109,6 @@ public class SphereController : MonoBehaviour
             float.IsNaN(depth) || float.IsInfinity(depth) || depth <= 0f)
             throw new InvalidOperationException("Reference position is invalid or behind camera.");
     }
-
-    private const float MinimumReferenceZeroToleranceDeg = 0.0005f;
-    [Tooltip("Static reference zero tolerance [deg]. Minimum 0.0005 deg; larger errors produce a warning. Near/Far sign validation remains active.")]
-    [SerializeField, Min(MinimumReferenceZeroToleranceDeg)]
-    private float referenceZeroToleranceDeg = MinimumReferenceZeroToleranceDeg;
 
     public BallDisparityCalculator DisparityCalculator => disparityCalculator;
     public Transform ReferenceSphere => sizeReferenceSphere;
@@ -124,7 +135,7 @@ public class SphereController : MonoBehaviour
         if (!away && !string.Equals(direction, "Far_To_Near", StringComparison.Ordinal))
             throw new ArgumentException("Direction must be Near_To_Far or Far_To_Near.");
         if (double.IsNaN(staticAngleDeg) || double.IsInfinity(staticAngleDeg))
-            throw new ArgumentException("Static disparity must be finite.");
+            throw new ArgumentException("Static reference-relative disparity must be finite.");
         // Keep the original fixed-reference experiment's serialized start Z values.
         float startZ = useDirectionSpecificReferenceZ
             ? (away ? directionalNearToFarStartZ : directionalFarToNearStartZ)
@@ -132,32 +143,20 @@ public class SphereController : MonoBehaviour
         if (float.IsNaN(startZ) || float.IsInfinity(startZ))
             throw new InvalidOperationException("Comparison sphere start Z must be finite.");
         start = new Vector3(comparisonX, comparisonY, startZ);
-        // The reference is calibrated to the Static ZDP. Never use the live Dynamic shift.
+        // Balanced Static ZDP is independent of the reference. The JSON angle
+        // is the comparison endpoint's relative disparity, not its absolute angle.
         double referenceRaw = disparityCalculator.AngularRawDisparityPixels(referencePosition);
         double referenceAngle = disparityCalculator.AngularDisparityDeg(referenceRaw, staticShiftPx);
-        if (float.IsNaN(referenceZeroToleranceDeg) || float.IsInfinity(referenceZeroToleranceDeg) ||
-            referenceZeroToleranceDeg < 0f)
-            throw new InvalidOperationException("Reference Zero Tolerance must be finite and nonnegative.");
-        // Existing Unity scenes/prefabs may still hold the old serialized value (0.0001).
-        // Enforce the new minimum at runtime without rounding any disparity or position.
-        double effectiveZeroToleranceDeg = Math.Max(
-            (double)referenceZeroToleranceDeg, MinimumReferenceZeroToleranceDeg);
-        if (Math.Abs(referenceAngle) > effectiveZeroToleranceDeg)
-            Debug.LogWarning($"Reference Sphere is not exactly at Static ZDP: {referenceAngle:F8} deg " +
-                $"(tolerance: {effectiveZeroToleranceDeg:F8} deg). " +
-                $"Recommended Base Shift: {referenceRaw * 0.5:F8} px. " +
-                "Continuing with the requested Static absolute angle and the existing Base Shift.", this);
         end = disparityCalculator.CalculatePositionFromStaticDisparity(
-            new Vector3(comparisonX, comparisonY, referencePosition.z), staticAngleDeg, staticShiftPx);
-        // Preserve the meaning of the sign as the correct Near/Far answer.
+            new Vector3(comparisonX, comparisonY, referencePosition.z),
+            referenceAngle + staticAngleDeg, staticShiftPx);
         double actualRelative = disparityCalculator.AngularDisparityDeg(
             disparityCalculator.AngularRawDisparityPixels(end), staticShiftPx) - referenceAngle;
-        if (staticAngleDeg != 0 && Math.Sign(actualRelative) != Math.Sign(staticAngleDeg))
+        if (Math.Abs(actualRelative - staticAngleDeg) > 0.00001 ||
+            (staticAngleDeg != 0 && Math.Sign(actualRelative) != Math.Sign(staticAngleDeg)))
             throw new InvalidOperationException(
-                $"Requested absolute angle {staticAngleDeg:F8} deg does not match actual Near/Far relation. " +
-                $"Static reference={referenceAngle:F8} deg, relative={actualRelative:F8} deg, " +
-                $"current base (per eye)={staticShiftPx:F8} px, recommended UI total={referenceRaw:F8} px. " +
-                "Recalibrate the Static ZDP.");
+                $"Requested relative angle {staticAngleDeg:F8} deg cannot be resolved. " +
+                $"Static reference={referenceAngle:F8} deg, relative={actualRelative:F8} deg.");
         double startRaw = disparityCalculator.AngularRawDisparityPixels(start);
         double endRaw = disparityCalculator.AngularRawDisparityPixels(end);
         if (CameraDepth(start) <= 0 || CameraDepth(end) <= 0 ||
@@ -190,6 +189,7 @@ public class SphereController : MonoBehaviour
         !startPoint.IsChildOf(transform) && !endPoint.IsChildOf(transform) &&
         stereoCamera != null && moveSpeed > 0f &&
         CameraDepth(sizeReferenceSphere != null ? sizeReferenceSphere.position : startPoint.position) > 0f &&
+        IsPositiveFinite(SizeCalibrationDepth(sizeReferenceSphere != null ? sizeReferenceSphere.position : startPoint.position)) &&
         CameraDepth(startPoint.position) > 0f && CameraDepth(endPoint.position) > 0f &&
         Vector3.Distance(startPoint.position, endPoint.position) > 0.000001f;
 
@@ -203,16 +203,6 @@ public class SphereController : MonoBehaviour
     private bool prepared;
     private bool scaleCompensationActive;
     private float moveStartedAt;
-
-#if UNITY_EDITOR
-    private void OnValidate()
-    {
-        if (!float.IsNaN(referenceZeroToleranceDeg) &&
-            !float.IsInfinity(referenceZeroToleranceDeg) &&
-            referenceZeroToleranceDeg < MinimumReferenceZeroToleranceDeg)
-            referenceZeroToleranceDeg = MinimumReferenceZeroToleranceDeg;
-    }
-#endif
 
     private void Awake() => ResetSphere();
 
@@ -282,11 +272,44 @@ public class SphereController : MonoBehaviour
     public float CameraDepth(Vector3 worldPosition) => stereoCamera == null ? 0f :
         Vector3.Dot(worldPosition - stereoCamera.position, stereoCamera.forward);
 
+    private static bool IsPositiveFinite(float value) =>
+        value > 0f && !float.IsNaN(value) && !float.IsInfinity(value);
+
+    private float SizeCalibrationDepth(Vector3 referencePosition)
+    {
+        // With no reference assigned, keep the original start-point fallback.
+        if (sizeReferenceSphere != null)
+            referencePosition.z = sizeCalibrationWorldZ;
+        return CameraDepth(referencePosition);
+    }
+
+    private void EnsureReferenceBaseScale()
+    {
+        if (sizeReferenceSphere == null || capturedReference == sizeReferenceSphere) return;
+        capturedReference = sizeReferenceSphere;
+        uncompensatedReferenceScale = sizeReferenceSphere.localScale;
+    }
+
+    private void ApplyReferenceApparentSize()
+    {
+        if (sizeReferenceSphere == null || sizeReferenceSphere == transform ||
+            sizeReferenceSphere.IsChildOf(transform) || transform.IsChildOf(sizeReferenceSphere))
+            return;
+        EnsureReferenceBaseScale();
+        float anchorDepth = SizeCalibrationDepth(sizeReferenceSphere.position);
+        float actualDepth = CameraDepth(sizeReferenceSphere.position);
+        if (IsPositiveFinite(anchorDepth) && IsPositiveFinite(actualDepth))
+            sizeReferenceSphere.localScale = uncompensatedReferenceScale * (actualDepth / anchorDepth);
+    }
+
     private void CaptureSizeReference()
     {
+        // Stop()/ResetSphere() restore the comparison's base Inspector scale
+        // before reaching here; this prevents cumulative scale drift.
         SizeReferenceScale = transform.localScale;
         Transform reference = sizeReferenceSphere != null ? sizeReferenceSphere : startPoint;
-        SizeReferenceDepth = reference != null ? CameraDepth(reference.position) : 0f;
+        SizeReferenceDepth = reference != null ? SizeCalibrationDepth(reference.position) : 0f;
+        ApplyReferenceApparentSize();
     }
 
     private void RestoreUncompensatedScale()
@@ -298,9 +321,9 @@ public class SphereController : MonoBehaviour
 
     private void ApplyApparentSize()
     {
-        if (!scaleCompensationActive || stereoCamera == null || SizeReferenceDepth <= 0f) return;
+        if (!scaleCompensationActive || stereoCamera == null || !IsPositiveFinite(SizeReferenceDepth)) return;
         float depth = CameraDepth(transform.position);
-        if (depth > 0f) transform.localScale = SizeReferenceScale * (depth / SizeReferenceDepth);
+        if (IsPositiveFinite(depth)) transform.localScale = SizeReferenceScale * (depth / SizeReferenceDepth);
     }
 
     public void ConfigureTrajectory(Vector3 start, Vector3 end, float speed, float fadeSeconds)

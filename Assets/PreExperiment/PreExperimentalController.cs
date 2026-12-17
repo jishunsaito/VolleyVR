@@ -248,15 +248,15 @@ public class PreExperimentalController : MonoBehaviour
             // Freeze the selected mode for this complete session.
             sphereController.SetDirectionSpecificReferenceMode(useDirectionSpecificReferenceZ);
             // Direction-specific trials are resolved from their own reference
-            // position and base shift, without moving the scene during preflight.
+            // position and the same Balanced ZDP shift, without moving the scene during preflight.
             initialDynamic = dhitController.IsDynamic;
             sessionDirectionSpecificReference = sphereController.UseDirectionSpecificReferenceZ;
             initialReferencePosition = sphereController.ReferenceSphere != null
                 ? (Vector3?)sphereController.ReferenceSphere.position : null;
             bool hasAngular = packedStimulusJsons != null &&
                 packedStimulusJsons.Any(a => a != null && StimulusController.IsAngularJson(a.text));
-            baseShift = hasAngular && !sessionDirectionSpecificReference
-                ? StimulusController.CalibrateStaticReference(sphereController, dhitController)
+            baseShift = hasAngular
+                ? StimulusController.CalculateBalancedStaticShift(sphereController)
                 : (initialDynamic ? dhitController.BaseShiftPixels : imageController.ShiftPixels);
             List<Trial> trials = CreateTrials();
             rows.Clear();
@@ -447,8 +447,8 @@ public class PreExperimentalController : MonoBehaviour
             // Re-establish exactly the same base shift for both modes before visible preview.
             dhitController.SetDynamicEnabled(false);
             dhitController.EndTrial();
-            if (trial.data.directionSpecificReference)
-                StimulusController.ApplyStaticReferenceCalibration(sphereController, dhitController,
+            if (trial.data.staticBaseShiftPx.HasValue && trial.data.referencePosition.HasValue)
+                StimulusController.ApplyBalancedStaticCalibration(sphereController, dhitController,
                     trial.data.referencePosition.Value, trial.data.staticBaseShiftPx.Value);
             else
                 dhitController.SetBaseShiftPixels(trial.data.staticBaseShiftPx ?? baseShift);
@@ -517,7 +517,7 @@ public class PreExperimentalController : MonoBehaviour
             lastAnswerText = $"<b>Last Response - Trial {i + 1}</b>\n" +
                 $"Block : {trial.block}\n" +
                 $"Stimulus : {trial.fileName}\n" +
-                (trial.data.targetStaticDisparityDeg.HasValue ? $"Target Static Angle : {trial.data.targetStaticDisparityDeg.Value:F6} deg\n" : "") +
+                (trial.data.targetStaticDisparityDeg.HasValue ? $"Target Relative Angle : {trial.data.targetStaticDisparityDeg.Value:F6} deg\n" : "") +
                 $"Answer : {answer}\n" +
                 $"Correct Answer : {correctAnswer}\n" +
                 $"Result : {(answer == correctAnswer ? "Correct" : "Incorrect")}\n" +
@@ -829,10 +829,11 @@ public class PreExperimentalController : MonoBehaviour
         "InputDevice", "ResponseTime_s", "StartX_m", "StartY_m", "StartZ_m", "EndX_m", "EndY_m", "EndZ_m",
         "Speed_m_s", "MovementTime_s", "InitialShift_px", "EndpointShift_px", "FadeIn_s", "PreMotionDelay_s",
         "PostMotionDelay_s", "FadeOut_s", "AnsweredAt",
-        "TargetStaticAbsoluteDisparity_deg", "CalculatedStaticRelativeDisparity_deg", "EndpointRelativeDisparity_deg",
+        "TargetStaticRelativeDisparity_deg", "CalculatedStaticRelativeDisparity_deg", "EndpointRelativeDisparity_deg",
         "RelativeDisparity_px", "EndpointReferenceDisparity_deg", "EndpointComparisonDisparity_deg", "BaseShift_px",
         "StaticReferenceDisparity_deg", "StaticComparisonDisparity_deg", "ConditionBlockID",
-        "ReferenceX_m", "ReferenceY_m", "ReferenceZ_m", "DirectionSpecificReference"
+        "ReferenceX_m", "ReferenceY_m", "ReferenceZ_m", "DirectionSpecificReference",
+        "StaticZdpMode"
     };
 
     // A CSV is the primary record. Each completed response is persisted
@@ -979,7 +980,8 @@ public class PreExperimentalController : MonoBehaviour
             trial.data.referencePosition.HasValue ? (object)trial.data.referencePosition.Value.x : null,
             trial.data.referencePosition.HasValue ? (object)trial.data.referencePosition.Value.y : null,
             trial.data.referencePosition.HasValue ? (object)trial.data.referencePosition.Value.z : null,
-            trial.data.directionSpecificReference ? 1 : 0 });
+            trial.data.directionSpecificReference ? 1 : 0,
+            trial.data.targetStaticDisparityDeg.HasValue ? "Balanced" : "Legacy" });
     }
 
 #if UNITY_EDITOR

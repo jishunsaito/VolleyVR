@@ -1045,6 +1045,7 @@ MonoBehaviour:
   moveSpeed: 4
   stereoCamera: {fileID: 1481926998}
   sizeReferenceSphere: {fileID: 2109721607}
+  sizeCalibrationWorldZ: -0.707
   disparityCalculator: {fileID: 1910387835}
   comparisonX: -0.5
   comparisonY: 2
@@ -1054,7 +1055,6 @@ MonoBehaviour:
   farToNearReferenceZ: -4.5
   directionalNearToFarStartZ: -2
   directionalFarToNearStartZ: 2
-  referenceZeroToleranceDeg: 0.0005
   fadeDuration: 0.1
 --- !u!135 &41389709
 SphereCollider:
@@ -36826,7 +36826,7 @@ PrefabInstance:
       objectReference: {fileID: 0}
     - target: {fileID: 4155782719608535059, guid: 5c9f43b626dd81e4587ebd5d2fd97004, type: 3}
       propertyPath: m_Layer
-      value: 6
+      value: 7
       objectReference: {fileID: 0}
     - target: {fileID: 4155782719608535059, guid: 5c9f43b626dd81e4587ebd5d2fd97004, type: 3}
       propertyPath: m_IsActive
@@ -49285,8 +49285,8 @@ MonoBehaviour:
   - {fileID: 4900000, guid: 4d8f5a76533b2a645b0ea1a569942907, type: 3}
   repeatCount: 3
   resultDirectoryPath: 
-  resultDirectory: {fileID: 102900000, guid: bd30149a32b66114d8736730502a5723, type: 3}
-  packedResultDirectoryPath: C:\Users\tklab\Desktop\VolleyVR\Assets\PreExperiment\Results
+  resultDirectory: {fileID: 102900000, guid: 0e92bd94b1c3a6b49ae83d96805b89e0, type: 3}
+  packedResultDirectoryPath: C:\Users\admin\Desktop\VolleyVR\Assets\PreExperiment\Result2
   fadeInDuration: 0.2
   preMotionDelay: 0.5
   postMotionDelay: 0.1
