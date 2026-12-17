@@ -23,13 +23,24 @@ public class PreExperimentalController : MonoBehaviour
     [Tooltip("Optional: disable the manual stimulus controller during the experiment to avoid duplicate HIT events.")]
     [SerializeField] private StimulusController manualStimulusController;
 
+    [Header("Experiment Mode")]
+    [Tooltip("OFF: fixed reference (original experiment). ON: reference and comparison start Z depend on motion direction. Changes apply before a new session or manual preview load.")]
+    [SerializeField] private bool useDirectionSpecificReferenceZ = false;
+
+    public void ApplyReferenceModeForPreview()
+    {
+        if (IsRunning || sphereController == null || sphereController.IsMoving || sphereController.IsFading)
+            return;
+        sphereController.SetDirectionSpecificReferenceMode(useDirectionSpecificReferenceZ);
+    }
+
     [Header("Stimuli")]
 #if UNITY_EDITOR
     [Tooltip("Drag a stimulus JSON folder anywhere under Assets.")]
     [SerializeField] private UnityEditor.DefaultAsset stimulusFolder;
 #endif
     [SerializeField, HideInInspector] private List<TextAsset> packedStimulusJsons = new List<TextAsset>();
-    [Min(1)][SerializeField] private int repeatCount = 1;
+    [Min(1)] [SerializeField] private int repeatCount = 1;
 
     [Header("Result Save Folder")]
     [Tooltip("Absolute folder path on the experiment PC. If empty, use Result Directory or persistentDataPath/Results.")]
@@ -41,10 +52,10 @@ public class PreExperimentalController : MonoBehaviour
     [SerializeField, HideInInspector] private string packedResultDirectoryPath = "";
 
     [Header("Timing [sec]")]
-    [Min(0f)][SerializeField] private float fadeInDuration = 0.2f;
-    [Min(0f)][SerializeField] private float preMotionDelay = 0.5f;
-    [Min(0f)][SerializeField] private float postMotionDelay = 0.2f;
-    [Min(0f)][SerializeField] private float fadeOutDuration = 0.2f;
+    [Min(0f)] [SerializeField] private float fadeInDuration = 0.2f;
+    [Min(0f)] [SerializeField] private float preMotionDelay = 0.5f;
+    [Min(0f)] [SerializeField] private float postMotionDelay = 0.2f;
+    [Min(0f)] [SerializeField] private float fadeOutDuration = 0.2f;
 
     [Header("Panel Navigation")]
     [SerializeField] private GameObject mainPanel;
@@ -98,6 +109,8 @@ public class PreExperimentalController : MonoBehaviour
     private bool controlsLocked;
     private bool[] panelStates;
     private float baseShift;
+    private Vector3? initialReferencePosition;
+    private bool sessionDirectionSpecificReference;
     private float endpointShift;
     private float endpointTime;
     private float sessionMoveSpeed;
@@ -178,6 +191,7 @@ public class PreExperimentalController : MonoBehaviour
 
     private void OnEnable()
     {
+        ApplyReferenceModeForPreview();
         if (experimentButton != null) experimentButton.onClick.AddListener(OpenExperimentPanel);
         if (startButton != null) startButton.onClick.AddListener(StartExperiment);
         if (backButton != null) backButton.onClick.AddListener(BackToMainPanel);
@@ -231,12 +245,17 @@ public class PreExperimentalController : MonoBehaviour
             RefreshPackedStimulusJsonsEditor();
             RefreshResultDirectoryEditor();
 #endif
-            // Calibrate once before resolving all angular endpoints; preserve legacy
-            // coordinate stimuli's manually configured Static shift.
+            // Freeze the selected mode for this complete session.
+            sphereController.SetDirectionSpecificReferenceMode(useDirectionSpecificReferenceZ);
+            // Direction-specific trials are resolved from their own reference
+            // position and base shift, without moving the scene during preflight.
             initialDynamic = dhitController.IsDynamic;
+            sessionDirectionSpecificReference = sphereController.UseDirectionSpecificReferenceZ;
+            initialReferencePosition = sphereController.ReferenceSphere != null
+                ? (Vector3?)sphereController.ReferenceSphere.position : null;
             bool hasAngular = packedStimulusJsons != null &&
                 packedStimulusJsons.Any(a => a != null && StimulusController.IsAngularJson(a.text));
-            baseShift = hasAngular
+            baseShift = hasAngular && !sessionDirectionSpecificReference
                 ? StimulusController.CalibrateStaticReference(sphereController, dhitController)
                 : (initialDynamic ? dhitController.BaseShiftPixels : imageController.ShiftPixels);
             List<Trial> trials = CreateTrials();
@@ -344,24 +363,10 @@ public class PreExperimentalController : MonoBehaviour
             int firstBlock = away ? 0 : 2;
             for (int rep = 1; rep <= repeatCount; rep++)
             {
-                blocks[firstBlock].Add(new Trial
-                {
-                    fileName = fileName,
-                    data = data,
-                    legacyOffsetCm = legacyOffsetCm,
-                    dynamicCondition = false,
-                    repeat = rep,
-                    conditionBlock = firstBlock + 1
-                });
-                blocks[firstBlock + 1].Add(new Trial
-                {
-                    fileName = fileName,
-                    data = data,
-                    legacyOffsetCm = legacyOffsetCm,
-                    dynamicCondition = true,
-                    repeat = rep,
-                    conditionBlock = firstBlock + 2
-                });
+                blocks[firstBlock].Add(new Trial { fileName = fileName, data = data, legacyOffsetCm = legacyOffsetCm,
+                    dynamicCondition = false, repeat = rep, conditionBlock = firstBlock + 1 });
+                blocks[firstBlock + 1].Add(new Trial { fileName = fileName, data = data, legacyOffsetCm = legacyOffsetCm,
+                    dynamicCondition = true, repeat = rep, conditionBlock = firstBlock + 2 });
             }
         }
         if (blocks.Any(b => b.Count == 0))
@@ -433,6 +438,7 @@ public class PreExperimentalController : MonoBehaviour
             progressText = $"<b>Block {trial.block} / 4</b>\n" +
                 $"Direction : {(trial.motionDirection == "Near_To_Far" ? "Near To Far (Away)" : "Far To Near (Approach)")}\n" +
                 $"HIT : {(trial.dynamicCondition ? "Dynamic" : "Static")}\n" +
+                (trial.data.referencePosition.HasValue ? $"Reference Z : {trial.data.referencePosition.Value.z:F3} m\n" : "") +
                 $"Block Trial : {blockIndex} / {blockTotal}\n" +
                 $"Total Trial : {i + 1} / {trials.Count}";
             completedText = $"Completed : {i} / {trials.Count}";
@@ -440,8 +446,12 @@ public class PreExperimentalController : MonoBehaviour
             imageController.SetFadeAmount(1f);
             // Re-establish exactly the same base shift for both modes before visible preview.
             dhitController.SetDynamicEnabled(false);
-            dhitController.SetBaseShiftPixels(baseShift);
             dhitController.EndTrial();
+            if (trial.data.directionSpecificReference)
+                StimulusController.ApplyStaticReferenceCalibration(sphereController, dhitController,
+                    trial.data.referencePosition.Value, trial.data.staticBaseShiftPx.Value);
+            else
+                dhitController.SetBaseShiftPixels(trial.data.staticBaseShiftPx ?? baseShift);
             sphereController.ConfigureTrajectory(trial.data.startPosition, trial.data.endPosition,
                 sessionMoveSpeed, sphereController.FadeDuration);
             if (!sphereController.PrepareForPlayback()) throw new InvalidOperationException("Cannot prepare " + trial.fileName);
@@ -727,7 +737,17 @@ public class PreExperimentalController : MonoBehaviour
         sessionFinished = true;
         experimentRoutine = null;
         if (imageController != null) { imageController.ResetFade(); imageController.SetFadeAmount(1f); }
-        if (sphereController != null) sphereController.Stop();
+        if (sphereController != null)
+        {
+            sphereController.Stop();
+            if (sessionDirectionSpecificReference && initialReferencePosition.HasValue)
+            {
+                // Restore the pre-session configuration, and require a new load before P.
+                try { sphereController.SetReferencePosition(initialReferencePosition.Value); }
+                catch (Exception ex) { Debug.LogWarning("Cannot restore previous reference: " + ex.Message, this); }
+                sphereController.BlockManualPlayback();
+            }
+        }
         if (dhitController != null)
         {
             dhitController.SetDynamicEnabled(false);
@@ -811,7 +831,8 @@ public class PreExperimentalController : MonoBehaviour
         "PostMotionDelay_s", "FadeOut_s", "AnsweredAt",
         "TargetStaticAbsoluteDisparity_deg", "CalculatedStaticRelativeDisparity_deg", "EndpointRelativeDisparity_deg",
         "RelativeDisparity_px", "EndpointReferenceDisparity_deg", "EndpointComparisonDisparity_deg", "BaseShift_px",
-        "StaticReferenceDisparity_deg", "StaticComparisonDisparity_deg", "ConditionBlockID"
+        "StaticReferenceDisparity_deg", "StaticComparisonDisparity_deg", "ConditionBlockID",
+        "ReferenceX_m", "ReferenceY_m", "ReferenceZ_m", "DirectionSpecificReference"
     };
 
     // A CSV is the primary record. Each completed response is persisted
@@ -924,6 +945,7 @@ public class PreExperimentalController : MonoBehaviour
         int correct = answer == trial.CorrectAnswer ? 1 : 0;
         double? staticRelative = null, endpointRelative = null, relativePx = null, refAngle = null, compAngle = null;
         double? staticReference = null, staticComparison = null;
+        float trialBaseShift = trial.data.staticBaseShiftPx ?? baseShift;
         var calc = sphereController.DisparityCalculator;
         if (calc != null && trial.data.referenceRawPx.HasValue && trial.data.endpointRawPx.HasValue)
         {
@@ -932,8 +954,8 @@ public class PreExperimentalController : MonoBehaviour
             // Do not discard a participant response if endpoint vergence is outside the model domain.
             try
             {
-                staticReference = calc.AngularDisparityDeg(refRaw, baseShift);
-                staticComparison = calc.AngularDisparityDeg(endRaw, baseShift);
+                staticReference = calc.AngularDisparityDeg(refRaw, trialBaseShift);
+                staticComparison = calc.AngularDisparityDeg(endRaw, trialBaseShift);
                 staticRelative = staticComparison.Value - staticReference.Value;
             }
             catch (Exception ex) { Debug.LogWarning("Static angular logging: " + ex.Message, this); }
@@ -952,7 +974,12 @@ public class PreExperimentalController : MonoBehaviour
             s.x, s.y, s.z, e.x, e.y, e.z, sessionMoveSpeed, sphereController.ActualMovementSeconds,
             initialShift, endpointShift, fadeInDuration, preMotionDelay, postMotionDelay, fadeOutDuration,
             DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff zzz", Invariant),
-            trial.data.targetStaticDisparityDeg, staticRelative, endpointRelative, relativePx, refAngle, compAngle, baseShift, staticReference, staticComparison, trial.conditionBlock });
+            trial.data.targetStaticDisparityDeg, staticRelative, endpointRelative, relativePx, refAngle, compAngle,
+            trialBaseShift, staticReference, staticComparison, trial.conditionBlock,
+            trial.data.referencePosition.HasValue ? (object)trial.data.referencePosition.Value.x : null,
+            trial.data.referencePosition.HasValue ? (object)trial.data.referencePosition.Value.y : null,
+            trial.data.referencePosition.HasValue ? (object)trial.data.referencePosition.Value.z : null,
+            trial.data.directionSpecificReference ? 1 : 0 });
     }
 
 #if UNITY_EDITOR
@@ -1194,6 +1221,15 @@ public class PreExperimentalControllerEditor : UnityEditor.Editor
         DrawDefaultInspector();
         serializedObject.Update();
         var controller = (PreExperimentalController)target;
+        if (Application.isPlaying)
+        {
+            // No per-frame runtime polling; synchronize only during Inspector use
+            // and at experiment start. Running sessions keep their selected mode.
+            controller.ApplyReferenceModeForPreview();
+            if (controller.IsRunning)
+                UnityEditor.EditorGUILayout.HelpBox("Experiment Mode changes apply to the next session.",
+                    UnityEditor.MessageType.Info);
+        }
         var resultPath = serializedObject.FindProperty("resultDirectoryPath");
         if (GUILayout.Button("Browse Result Directory..."))
         {

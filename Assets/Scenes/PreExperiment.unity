@@ -1050,6 +1050,10 @@ MonoBehaviour:
   comparisonY: 2
   nearStartZ: -4.5
   farStartZ: 4.5
+  nearToFarReferenceZ: 4.5
+  farToNearReferenceZ: -4.5
+  directionalNearToFarStartZ: -2
+  directionalFarToNearStartZ: 2
   referenceZeroToleranceDeg: 0.0005
   fadeDuration: 0.1
 --- !u!135 &41389709
@@ -1138,7 +1142,7 @@ Transform:
   m_GameObject: {fileID: 41389707}
   serializedVersion: 2
   m_LocalRotation: {x: 0, y: 0, z: 0, w: 1}
-  m_LocalPosition: {x: -0.5, y: 2.06415, z: -0.07937}
+  m_LocalPosition: {x: -0.5, y: 2.06415, z: 2}
   m_LocalScale: {x: 0.24, y: 0.24, z: 0.24}
   m_ConstrainProportionsScale: 0
   m_Children: []
@@ -49252,6 +49256,7 @@ MonoBehaviour:
   dhitController: {fileID: 651576302}
   imageController: {fileID: 2016694088}
   manualStimulusController: {fileID: 1834423720}
+  useDirectionSpecificReferenceZ: 1
   stimulusFolder: {fileID: 102900000, guid: d8c7ca7f835056e47b0512f9524f1279, type: 3}
   packedStimulusJsons:
   - {fileID: 4900000, guid: 26cd88973cfae98469c14fb67f5ba81c, type: 3}
@@ -49281,7 +49286,7 @@ MonoBehaviour:
   repeatCount: 3
   resultDirectoryPath: 
   resultDirectory: {fileID: 102900000, guid: bd30149a32b66114d8736730502a5723, type: 3}
-  packedResultDirectoryPath: C:\Users\admin\Desktop\VolleyVR\Assets\PreExperiment\Results
+  packedResultDirectoryPath: C:\Users\tklab\Desktop\VolleyVR\Assets\PreExperiment\Results
   fadeInDuration: 0.2
   preMotionDelay: 0.5
   postMotionDelay: 0.1

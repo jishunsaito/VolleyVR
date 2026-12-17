@@ -23,6 +23,77 @@ public class SphereController : MonoBehaviour
     [SerializeField] private float nearStartZ = -4.5f;
     [SerializeField] private float farStartZ = 4.5f;
 
+    [Header("Direction-specific reference (optional)")]
+    // The experiment mode is selected only on PreExperimentalController.
+    private bool useDirectionSpecificReferenceZ;
+    private float? fixedReferenceZBeforeMode;
+    [SerializeField] private float nearToFarReferenceZ = 4.5f;
+    [SerializeField] private float farToNearReferenceZ = -4.5f;
+    [Tooltip("Comparison sphere start Z in direction-specific mode (near to far).")]
+    [SerializeField] private float directionalNearToFarStartZ = -2f;
+    [Tooltip("Comparison sphere start Z in direction-specific mode (far to near).")]
+    [SerializeField] private float directionalFarToNearStartZ = 2f;
+    public bool UseDirectionSpecificReferenceZ => useDirectionSpecificReferenceZ;
+
+    public void SetDirectionSpecificReferenceMode(bool enabled)
+    {
+        if (useDirectionSpecificReferenceZ == enabled) return;
+        if (enabled)
+        {
+            fixedReferenceZBeforeMode = sizeReferenceSphere != null
+                ? (float?)sizeReferenceSphere.position.z : null;
+        }
+        else
+        {
+            if (sizeReferenceSphere != null && fixedReferenceZBeforeMode.HasValue)
+            {
+                Vector3 position = sizeReferenceSphere.position;
+                position.z = fixedReferenceZBeforeMode.Value;
+                sizeReferenceSphere.position = position;
+            }
+            fixedReferenceZBeforeMode = null;
+        }
+        useDirectionSpecificReferenceZ = enabled;
+        // Existing markers belong to the previous mode; require a fresh load.
+        BlockManualPlayback();
+    }
+
+    public Vector3 GetReferencePositionForDirection(string direction)
+    {
+        if (sizeReferenceSphere == null || sizeReferenceSphere == transform ||
+            sizeReferenceSphere.IsChildOf(transform) || transform.IsChildOf(sizeReferenceSphere))
+            throw new InvalidOperationException("Assign a separate stationary Size Reference Sphere.");
+        bool away = direction == "Near_To_Far";
+        if (!away && direction != "Far_To_Near")
+            throw new ArgumentException("Direction must be Near_To_Far or Far_To_Near.");
+        Vector3 position = sizeReferenceSphere.position;
+        if (useDirectionSpecificReferenceZ)
+            position.z = away ? nearToFarReferenceZ : farToNearReferenceZ;
+        ValidateReferencePosition(position);
+        return position;
+    }
+
+    public void SetReferencePosition(Vector3 position)
+    {
+        if (sizeReferenceSphere == null || sizeReferenceSphere == transform ||
+            sizeReferenceSphere.IsChildOf(transform) || transform.IsChildOf(sizeReferenceSphere))
+            throw new InvalidOperationException("Assign a separate stationary Size Reference Sphere.");
+        ValidateReferencePosition(position);
+        if (useDirectionSpecificReferenceZ && !fixedReferenceZBeforeMode.HasValue)
+            fixedReferenceZBeforeMode = sizeReferenceSphere.position.z;
+        sizeReferenceSphere.position = position;
+    }
+
+    private void ValidateReferencePosition(Vector3 position)
+    {
+        float depth = CameraDepth(position);
+        if (float.IsNaN(position.x) || float.IsInfinity(position.x) ||
+            float.IsNaN(position.y) || float.IsInfinity(position.y) ||
+            float.IsNaN(position.z) || float.IsInfinity(position.z) ||
+            float.IsNaN(depth) || float.IsInfinity(depth) || depth <= 0f)
+            throw new InvalidOperationException("Reference position is invalid or behind camera.");
+    }
+
     private const float MinimumReferenceZeroToleranceDeg = 0.0005f;
     [Tooltip("Static reference zero tolerance [deg]. Minimum 0.0005 deg; larger errors produce a warning. Near/Far sign validation remains active.")]
     [SerializeField, Min(MinimumReferenceZeroToleranceDeg)]
@@ -36,6 +107,15 @@ public class SphereController : MonoBehaviour
     public void ResolveAngularTrajectory(string direction, double staticAngleDeg,
         double staticShiftPx, out Vector3 start, out Vector3 end)
     {
+        if (sizeReferenceSphere == null)
+            throw new InvalidOperationException("Assign Size Reference Sphere.");
+        ResolveAngularTrajectory(direction, staticAngleDeg, staticShiftPx,
+            sizeReferenceSphere.position, out start, out end);
+    }
+
+    public void ResolveAngularTrajectory(string direction, double staticAngleDeg,
+        double staticShiftPx, Vector3 referencePosition, out Vector3 start, out Vector3 end)
+    {
         if (disparityCalculator == null || sizeReferenceSphere == null || stereoCamera == null)
             throw new InvalidOperationException("Assign Disparity Calculator, Size Reference Sphere and Stereo Camera.");
         if (sizeReferenceSphere == transform || sizeReferenceSphere.IsChildOf(transform))
@@ -45,9 +125,15 @@ public class SphereController : MonoBehaviour
             throw new ArgumentException("Direction must be Near_To_Far or Far_To_Near.");
         if (double.IsNaN(staticAngleDeg) || double.IsInfinity(staticAngleDeg))
             throw new ArgumentException("Static disparity must be finite.");
-        start = new Vector3(comparisonX, comparisonY, away ? nearStartZ : farStartZ);
+        // Keep the original fixed-reference experiment's serialized start Z values.
+        float startZ = useDirectionSpecificReferenceZ
+            ? (away ? directionalNearToFarStartZ : directionalFarToNearStartZ)
+            : (away ? nearStartZ : farStartZ);
+        if (float.IsNaN(startZ) || float.IsInfinity(startZ))
+            throw new InvalidOperationException("Comparison sphere start Z must be finite.");
+        start = new Vector3(comparisonX, comparisonY, startZ);
         // The reference is calibrated to the Static ZDP. Never use the live Dynamic shift.
-        double referenceRaw = disparityCalculator.AngularRawDisparityPixels(sizeReferenceSphere.position);
+        double referenceRaw = disparityCalculator.AngularRawDisparityPixels(referencePosition);
         double referenceAngle = disparityCalculator.AngularDisparityDeg(referenceRaw, staticShiftPx);
         if (float.IsNaN(referenceZeroToleranceDeg) || float.IsInfinity(referenceZeroToleranceDeg) ||
             referenceZeroToleranceDeg < 0f)
@@ -62,7 +148,7 @@ public class SphereController : MonoBehaviour
                 $"Recommended Base Shift: {referenceRaw * 0.5:F8} px. " +
                 "Continuing with the requested Static absolute angle and the existing Base Shift.", this);
         end = disparityCalculator.CalculatePositionFromStaticDisparity(
-            new Vector3(comparisonX, comparisonY, sizeReferenceSphere.position.z), staticAngleDeg, staticShiftPx);
+            new Vector3(comparisonX, comparisonY, referencePosition.z), staticAngleDeg, staticShiftPx);
         // Preserve the meaning of the sign as the correct Near/Far answer.
         double actualRelative = disparityCalculator.AngularDisparityDeg(
             disparityCalculator.AngularRawDisparityPixels(end), staticShiftPx) - referenceAngle;

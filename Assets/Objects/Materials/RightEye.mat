@@ -60,13 +60,13 @@ Material:
     - _DisplayHeight: 0
     - _EyeOffsetX: 0
     - _EyeOffsetY: 0
-    - _FadeAmount: 0
+    - _FadeAmount: 1
     - _FlipY: 0
     - _GuardBandPixels: 200
     - _GuardBandPixelsY: 0
     - _MirrorX: 1
     - _PreviewMode: 0
-    - _ShiftPixels: -70.161476
+    - _ShiftPixels: -48.35222
     - _SupersampleOutput: 1
     - _SupersamplingScale: 3
     - _UseCurvedUvLut: 0

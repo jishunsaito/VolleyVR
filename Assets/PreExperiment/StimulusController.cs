@@ -41,6 +41,9 @@ public class StimulusController : MonoBehaviour
         public double? targetStaticDisparityDeg;
         public double? referenceRawPx;
         public double? endpointRawPx;
+        public Vector3? referencePosition;
+        public float? staticBaseShiftPx;
+        public bool directionSpecificReference;
     }
 
     private static bool HasField(string json, string field) =>
@@ -49,30 +52,55 @@ public class StimulusController : MonoBehaviour
     public static bool IsAngularJson(string json) =>
         HasField(json, "direction") || HasField(json, "staticDisparityDeg") || HasField(json, "relativeDisparityDeg");
 
-    // Calibrate once at explicit load/apply/session start. Both conditions use the
-    // identical calibrated Static base, never the final shift from a Dynamic trial.
-    public static float CalibrateStaticReference(SphereController sphere, Perception_DHITController dhit)
+    // Pure calibration allows all trials to be resolved without moving scene objects.
+    public static float CalculateStaticReferenceShift(SphereController sphere, Vector3 referencePosition)
     {
-        if (sphere == null || sphere.DisparityCalculator == null || sphere.ReferenceSphere == null || dhit == null)
-            throw new InvalidOperationException("Assign SphereController, DisparityCalculator, Size Reference Sphere and Perception_DHITController.");
-        if (sphere.ReferenceSphere == sphere.transform || sphere.ReferenceSphere.IsChildOf(sphere.transform))
+        if (sphere == null || sphere.DisparityCalculator == null || sphere.ReferenceSphere == null)
+            throw new InvalidOperationException("Assign SphereController, DisparityCalculator and Size Reference Sphere.");
+        if (sphere.ReferenceSphere == sphere.transform || sphere.ReferenceSphere.IsChildOf(sphere.transform) ||
+            sphere.transform.IsChildOf(sphere.ReferenceSphere))
             throw new InvalidOperationException("Size Reference Sphere must be a separate stationary object.");
-
-        var calc = sphere.DisparityCalculator;
-        double raw = calc.AngularRawDisparityPixels(sphere.ReferenceSphere.position);
+        if (sphere.CameraDepth(referencePosition) <= 0f)
+            throw new InvalidOperationException("Reference sphere is behind camera.");
+        double raw = sphere.DisparityCalculator.AngularRawDisparityPixels(referencePosition);
         double perEye = raw * 0.5;
         if (double.IsNaN(perEye) || double.IsInfinity(perEye) || Math.Abs(perEye) > float.MaxValue)
             throw new InvalidOperationException("Invalid static reference calibration.");
+        float shift = (float)perEye;
+        double residual = sphere.DisparityCalculator.AngularDisparityDeg(raw, shift);
+        if (double.IsNaN(residual) || Math.Abs(residual) > 0.00001)
+            throw new InvalidOperationException("Static reference zero cannot be resolved at this position.");
+        return shift;
+    }
 
-        dhit.SetBaseShiftPixels((float)perEye);
+    public static float ApplyStaticReferenceCalibration(SphereController sphere,
+        Perception_DHITController dhit, Vector3 referencePosition, float shift)
+    {
+        if (dhit == null) throw new InvalidOperationException("Assign Perception_DHITController.");
+        float expected = CalculateStaticReferenceShift(sphere, referencePosition);
+        if (Math.Abs(expected - shift) > 0.0001f)
+            throw new InvalidOperationException("Reference geometry changed after trajectory calculation. Reload stimulus.");
+        sphere.SetReferencePosition(referencePosition);
+        dhit.SetBaseShiftPixels(shift);
         dhit.RestoreBaseShiftForPreview();
         float applied = dhit.BaseShiftPixels;
+        var calc = sphere.DisparityCalculator;
+        double raw = calc.AngularRawDisparityPixels(referencePosition);
         double residual = calc.AngularDisparityDeg(raw, applied);
-        if (Math.Abs(residual) > 0.00001 ||
+        if (double.IsNaN(residual) || Math.Abs(residual) > 0.00001 ||
             Math.Abs(calc.AngularCurrentShiftPixels - (double)applied) > 0.0001)
             throw new InvalidOperationException($"Static reference calibration failed: residual={residual:F8} deg. Check shared ImageController references.");
+        return applied;
+    }
 
-        Debug.Log($"[Static ZDP calibration] Base (per eye)={applied:F6} px; UI total={2.0 * applied:F6} px; Reference={residual:F8} deg.", sphere);
+    public static float CalibrateStaticReference(SphereController sphere, Perception_DHITController dhit)
+    {
+        if (sphere == null || sphere.ReferenceSphere == null)
+            throw new InvalidOperationException("Assign Size Reference Sphere.");
+        Vector3 position = sphere.ReferenceSphere.position;
+        float applied = ApplyStaticReferenceCalibration(sphere, dhit, position,
+            CalculateStaticReferenceShift(sphere, position));
+        Debug.Log($"[Static ZDP calibration] Base (per eye)={applied:F6} px; UI total={2.0 * applied:F6} px; Reference Z={position.z:F6}", sphere);
         return applied;
     }
 
@@ -109,13 +137,21 @@ public class StimulusController : MonoBehaviour
             }
             if (double.IsNaN(angle) || double.IsInfinity(angle))
                 throw new InvalidDataException("Invalid Static disparity angle.");
-            sphere.ResolveAngularTrajectory(direction, angle, staticShiftPx,
+            Vector3 referencePosition = sphere.GetReferencePositionForDirection(direction);
+            float trialShift = sphere.UseDirectionSpecificReferenceZ
+                ? CalculateStaticReferenceShift(sphere, referencePosition) : (float)staticShiftPx;
+            sphere.ResolveAngularTrajectory(direction, angle, trialShift, referencePosition,
                 out result.startPosition, out result.endPosition);
             result.direction = direction;
             result.targetStaticDisparityDeg = angle;
+            result.referencePosition = referencePosition;
+            result.staticBaseShiftPx = trialShift;
+            result.directionSpecificReference = sphere.UseDirectionSpecificReferenceZ;
         }
         else
         {
+            if (sphere.UseDirectionSpecificReferenceZ)
+                throw new InvalidDataException("Direction-specific reference requires angular JSON, not legacy coordinates.");
             if (!HasField(json, "startPosition") || !HasField(json, "endPosition"))
                 throw new InvalidDataException("Legacy JSON needs startPosition and endPosition.");
             var nan = new Vector3(float.NaN, float.NaN, float.NaN);
@@ -130,7 +166,8 @@ public class StimulusController : MonoBehaviour
             throw new InvalidDataException("Invalid stimulus positions or endpoint behind camera.");
         if (sphere.DisparityCalculator != null && sphere.ReferenceSphere != null)
         {
-            result.referenceRawPx = sphere.DisparityCalculator.AngularRawDisparityPixels(sphere.ReferenceSphere.position);
+            if (!result.referencePosition.HasValue) result.referencePosition = sphere.ReferenceSphere.position;
+            result.referenceRawPx = sphere.DisparityCalculator.AngularRawDisparityPixels(result.referencePosition.Value);
             result.endpointRawPx = sphere.DisparityCalculator.AngularRawDisparityPixels(result.endPosition);
         }
         return result;
@@ -157,9 +194,11 @@ public class StimulusController : MonoBehaviour
         if (!CanOpenFileDialog()) return;
         try
         {
-            double staticShift = CalibrateStaticReference(sphereController, dhitController);
-            sphereController.ResolveAngularTrajectory(manualDirection, manualStaticDisparityDeg, staticShift,
+            Vector3 referencePosition = sphereController.GetReferencePositionForDirection(manualDirection);
+            float staticShift = CalculateStaticReferenceShift(sphereController, referencePosition);
+            sphereController.ResolveAngularTrajectory(manualDirection, manualStaticDisparityDeg, staticShift, referencePosition,
                 out Vector3 start, out Vector3 end);
+            ApplyStaticReferenceCalibration(sphereController, dhitController, referencePosition, staticShift);
             sphereController.ConfigureTrajectory(start, end, sphereController.MoveSpeed, sphereController.FadeDuration);
             stimulusId = manualDirection + "_" + manualStaticDisparityDeg.ToString("+0.########;-0.########;0", CultureInfo.InvariantCulture) + "deg";
             currentFilePath = "";
@@ -332,7 +371,11 @@ public class StimulusController : MonoBehaviour
                 if (Math.Abs(angle - manualStaticDisparityDeg) <= 0.00001) angle = manualStaticDisparityDeg;
                 string direction = endRaw < startRaw ? "Near_To_Far" : "Far_To_Near";
                 // Angular JSON must reproduce the current geometry from the common settings.
-                sphereController.ResolveAngularTrajectory(direction, angle, staticShift, out Vector3 start, out Vector3 end);
+                Vector3 referencePosition = sphereController.GetReferencePositionForDirection(direction);
+                if (Vector3.Distance(referencePosition, sphereController.ReferenceSphere.position) > 0.0001f)
+                    throw new InvalidOperationException("Reference does not match the selected direction. Apply Angular Stimulus first.");
+                sphereController.ResolveAngularTrajectory(direction, angle, staticShift, referencePosition,
+                    out Vector3 start, out Vector3 end);
                 if (Vector3.Distance(start, data.startPosition) > 0.0001f || Vector3.Distance(end, data.endPosition) > 0.001f)
                     throw new InvalidOperationException("Markers differ from common Angular Stimulus Settings. Apply Angular Stimulus first, or turn Save Angular Json OFF.");
                 jsonToSave = JsonUtility.ToJson(new AngularStimulusData { direction = direction, staticDisparityDeg = angle }, true);
@@ -518,8 +561,14 @@ public class StimulusController : MonoBehaviour
                 throw new InvalidOperationException("Stop manual playback before applying the selected stimulus.");
             string json = File.ReadAllText(path);
             bool angular = IsAngularJson(json);
-            double staticShift = angular ? CalibrateStaticReference(sphereController, dhitController) : 0.0;
+            if (angular && sphereController.ReferenceSphere == null)
+                throw new InvalidOperationException("Assign Size Reference Sphere.");
+            double staticShift = angular && !sphereController.UseDirectionSpecificReferenceZ
+                ? CalculateStaticReferenceShift(sphereController, sphereController.ReferenceSphere.position) : 0.0;
             ResolvedStimulus data = ResolveJson(json, sphereController, staticShift);
+            if (angular)
+                staticShift = ApplyStaticReferenceCalibration(sphereController, dhitController,
+                    data.referencePosition.Value, data.staticBaseShiftPx.Value);
             sphereController.ConfigureTrajectory(data.startPosition, data.endPosition,
                 sphereController.MoveSpeed, sphereController.FadeDuration);
             if (data.targetStaticDisparityDeg.HasValue)
@@ -538,7 +587,7 @@ public class StimulusController : MonoBehaviour
                 var calc = sphereController.DisparityCalculator;
                 double referenceAngle = calc.AngularDisparityDeg(data.referenceRawPx.Value, staticShift);
                 double endpointAngle = calc.AngularDisparityDeg(data.endpointRawPx.Value, staticShift);
-                status += $"\nStatic target: {manualStaticDisparityDeg:F8} deg; Base Shift: {staticShift:F8} px" +
+                status += $"\nReference Z: {data.referencePosition.Value.z:F6}; Static target: {manualStaticDisparityDeg:F8} deg; Base Shift: {staticShift:F8} px" +
                     $"\nStatic reference: {referenceAngle:F8} deg; Static endpoint: {endpointAngle:F8} deg" +
                     $"\nStatic relative: {endpointAngle - referenceAngle:F8} deg";
             }
