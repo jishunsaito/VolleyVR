@@ -203,6 +203,11 @@ public class SphereController : MonoBehaviour
     private bool prepared;
     private bool scaleCompensationActive;
     private float moveStartedAt;
+    // Only experiment playback opts into timed motion. The original manual
+    // playback and fixed-speed MoveTowards branch remain unchanged.
+    private float timedMovementDuration;
+    private double timedMovementStartedAt;
+    private Vector3 timedMovementStart, timedMovementEnd;
 
     private void Awake() => ResetSphere();
 
@@ -228,14 +233,29 @@ public class SphereController : MonoBehaviour
         }
         if (!IsMoving || Time.deltaTime <= 0f) return;
 
-        transform.position = Vector3.MoveTowards(transform.position, endPoint.position, moveSpeed * Time.deltaTime);
-        ApplyApparentSize();
-        if ((transform.position - endPoint.position).sqrMagnitude > 1e-12f) return;
-
-        transform.position = endPoint.position;
+        if (timedMovementDuration > 0f)
+        {
+            // Use absolute frame time, not accumulated delta time. Every trial
+            // has the same planned duration, with only display-frame rounding.
+            double elapsed = Time.unscaledTimeAsDouble - timedMovementStartedAt;
+            float t = Mathf.Clamp01((float)(elapsed / timedMovementDuration));
+            transform.position = Vector3.Lerp(timedMovementStart, timedMovementEnd, t);
+            ApplyApparentSize();
+            if (elapsed < timedMovementDuration) return;
+            transform.position = timedMovementEnd;
+            ActualMovementSeconds = (float)elapsed;
+        }
+        else
+        {
+            transform.position = Vector3.MoveTowards(transform.position, endPoint.position, moveSpeed * Time.deltaTime);
+            ApplyApparentSize();
+            if ((transform.position - endPoint.position).sqrMagnitude > 1e-12f) return;
+            transform.position = endPoint.position;
+            ActualMovementSeconds = Time.realtimeSinceStartup - moveStartedAt;
+        }
         ApplyApparentSize();
         IsMoving = false;
-        ActualMovementSeconds = Time.realtimeSinceStartup - moveStartedAt;
+        timedMovementDuration = 0f;
         // Keep position, visibility and the compensated endpoint scale.
         EndpointReached?.Invoke();
         PlaybackFinished?.Invoke();
@@ -370,9 +390,19 @@ public class SphereController : MonoBehaviour
     }
 
     // Start without changing position or scale after the preview interval.
-    public bool StartPreparedPlayback()
+    public bool StartPreparedPlayback() => StartPreparedPlayback(0f);
+
+    public bool StartPreparedPlayback(float fixedDurationSeconds)
     {
-        if (!prepared || !IsReady || IsMoving) return false;
+        if (!prepared || !IsReady || IsMoving ||
+            float.IsNaN(fixedDurationSeconds) || float.IsInfinity(fixedDurationSeconds) ||
+            fixedDurationSeconds < 0f) return false;
+        timedMovementDuration = fixedDurationSeconds;
+        timedMovementStartedAt = Time.unscaledTimeAsDouble;
+        timedMovementStart = startPoint.position;
+        timedMovementEnd = endPoint.position;
+        if (fixedDurationSeconds > 0f)
+            moveSpeed = Vector3.Distance(timedMovementStart, timedMovementEnd) / fixedDurationSeconds;
         prepared = false;
         IsMoving = true;
         moveStartedAt = Time.realtimeSinceStartup;
@@ -396,6 +426,7 @@ public class SphereController : MonoBehaviour
         bool active = IsMoving || prepared;
         IsMoving = false;
         prepared = false;
+        timedMovementDuration = 0f;
         RestoreUncompensatedScale();
         if (active) PlaybackCancelled?.Invoke();
     }

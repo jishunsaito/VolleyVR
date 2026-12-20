@@ -82,6 +82,42 @@ public class Perception_DHITController : MonoBehaviour
         ballDisparityCalculator != null && ballDisparityCalculator.HasFarPole
             ? ballDisparityCalculator.FarPoleDisparityPixels * 0.5f : 0f;
 
+    // Pure preflight calculation using exactly the pole, units, angular
+    // conversion and speed used by LateUpdate. Does not move the ZDP.
+    // away=true (Near_To_Far) targets Near; approach targets Far.
+    public bool TryGetTrialTargetTiming(bool away, float initialShiftPixels,
+        out float targetShift, out float requiredSeconds, out string reason)
+    {
+        targetShift = 0f;
+        requiredSeconds = 0f;
+        reason = "";
+        if (imageController == null || ballDisparityCalculator == null ||
+            (away ? !ballDisparityCalculator.HasNearPole : !ballDisparityCalculator.HasFarPole))
+        {
+            reason = "Target pole / DHIT references unavailable.";
+            return false;
+        }
+        float rawPole = away ? ballDisparityCalculator.NearPoleDisparityPixels
+                            : ballDisparityCalculator.FarPoleDisparityPixels;
+        targetShift = rawPole * 0.5f;
+        float residual = rawPole - 2f * initialShiftPixels;
+        if (!IsValidDisparityGeometry(residual) ||
+            float.IsNaN(disparityAngleSpeedDegPerSec) ||
+            float.IsInfinity(disparityAngleSpeedDegPerSec) ||
+            disparityAngleSpeedDegPerSec <= 0f)
+        {
+            reason = "Invalid DHIT geometry or non-positive angular shift speed.";
+            return false;
+        }
+        requiredSeconds = Mathf.Abs(DispPxToAngleDeg(residual)) / disparityAngleSpeedDegPerSec;
+        if (float.IsNaN(requiredSeconds) || float.IsInfinity(requiredSeconds))
+        {
+            reason = "Invalid target shift duration.";
+            return false;
+        }
+        return true;
+    }
+
     private void Awake()
     {
         observedDynamicMode = dhitEnabled;

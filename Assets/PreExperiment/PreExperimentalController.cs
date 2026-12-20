@@ -3,9 +3,7 @@ using System.Collections;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
-using System.IO.Compression;
 using System.Text;
-using System.Xml;
 using System.Linq;
 using System.Text.RegularExpressions;
 using TMPro;
@@ -42,8 +40,22 @@ public class PreExperimentalController : MonoBehaviour
     [SerializeField, HideInInspector] private List<TextAsset> packedStimulusJsons = new List<TextAsset>();
     [Min(1)] [SerializeField] private int repeatCount = 1;
 
+    [Header("Fixed Movement Duration")]
+    [Tooltip("ON: randomize start Z and speed together at a fixed motion duration. OFF: use the original resolved start position and the SphereController Move Speed, without any randomization.")]
+    [SerializeField] private bool useFixedMovementTime = false;
+    [Min(0.001f)]
+    [Tooltip("Seconds from movement onset to ball endpoint; excludes fade-in, pre-motion, hold and fade-out.")]
+    [SerializeField] private float fixedMovementTimeSec = 1.7f;
+    [Tooltip("X = minimum offset, Y = maximum offset in meters, relative to the original start Z of each direction. Used only in fixed-duration mode.")]
+    [SerializeField] private Vector2 startZOffsetRangeM = new Vector2(-1f, 1f);
+    [Tooltip("X = minimum, Y = maximum allowed speed in m/s. Used only in fixed-duration mode. Actual speeds come from the common feasible interval across ALL stimuli.")]
+    [SerializeField] private Vector2 moveSpeedRangeMps = new Vector2(3.5f, 4.5f);
+    [Min(0f)]
+    [Tooltip("Extra time beyond the longest calculated DHIT shift, to cover direction detection and frame rounding. A too-short duration rejects the session before trials.")]
+    [SerializeField] private float dhitTimeMarginSec = 0.2f;
+
     [Header("Result Save Folder")]
-    [Tooltip("Absolute folder path on the experiment PC. If empty, use Result Directory or persistentDataPath/Results.")]
+    [Tooltip("Completed CSVs only: one Result_<ParticipantID>.csv per participant. If blank, use Result Directory or persistentDataPath/Results. In-progress data is stored separately.")]
     [SerializeField] private string resultDirectoryPath = "";
 #if UNITY_EDITOR
     [Tooltip("Optional: drag a folder from the Project window. Result Directory Path takes priority.")]
@@ -82,14 +94,27 @@ public class PreExperimentalController : MonoBehaviour
     public bool IsRunning { get; private set; }
     public bool IsResting { get; private set; }
     public string ResultPath { get; private set; }
+    // These two paths identify the planned final CSV, which does not exist
+    // until the entire session has completed successfully.
     public string CsvResultPath { get; private set; }
+    public string InProgressPath { get; private set; }
+    public static string InProgressDirectory => Path.Combine(Application.persistentDataPath, "PreExperiment_InProgress");
     private int csvSavedCount;
-    private int excelSavedCount;
+    private int sessionTrialCount;
+    private bool finalCsvPublished;
+    private readonly List<string> sessionJournalPaths = new List<string>();
 
     private class Trial
     {
         public string fileName;
         public StimulusController.ResolvedStimulus data;
+        // Resolved JSON stays immutable and shared with the paired HIT trial.
+        // Only these per-pair motion parameters are changed by randomization.
+        public Vector3 startPosition;
+        public float moveSpeed;
+        public float fixedDurationSeconds;
+        public float MovementDistance => Vector3.Distance(startPosition, data.endPosition);
+        public float PlannedMovementSeconds => fixedDurationSeconds > 0f ? fixedDurationSeconds : MovementDistance / moveSpeed;
         public double? legacyOffsetCm;
         public string CorrectAnswer => (data.targetStaticDisparityDeg ?? legacyOffsetCm ?? 0.0) > 0 ? "Near" : "Far";
         public bool dynamicCondition;
@@ -99,6 +124,15 @@ public class PreExperimentalController : MonoBehaviour
         public string motionDirection => conditionBlock <= 2 ? "Near_To_Far" : "Far_To_Near";
     }
 
+    private sealed class TrialTemplate
+    {
+        public string fileName;
+        public StimulusController.ResolvedStimulus data;
+        public bool away;
+        public double? legacyOffsetCm;
+    }
+
+    private const float DhitTargetTolerancePx = 0.001f;
     private static readonly CultureInfo Invariant = CultureInfo.InvariantCulture;
     private readonly List<object[]> rows = new List<object[]>();
     private Coroutine experimentRoutine;
@@ -114,6 +148,12 @@ public class PreExperimentalController : MonoBehaviour
     private float endpointShift;
     private float endpointTime;
     private float sessionMoveSpeed;
+    private bool sessionFixedMovementTime;
+    private float sessionMovementTimeSec, sessionDhitMarginSec, sessionMinDhitMotionSec;
+    private Vector2? sessionEffectiveSpeedRange;
+    private float? trialDhitTargetShift, trialDhitRequiredSeconds;
+    private Vector2 sessionStartZOffsetRangeM, sessionMoveSpeedRangeMps;
+    private Vector3 initialStartPosition, initialEndPosition;
     private bool initialDynamic;
     private string participantId, gender, sessionDate;
     private int age, seed, sessionRepeats;
@@ -258,17 +298,36 @@ public class PreExperimentalController : MonoBehaviour
             baseShift = hasAngular
                 ? StimulusController.CalculateBalancedStaticShift(sphereController)
                 : (initialDynamic ? dhitController.BaseShiftPixels : imageController.ShiftPixels);
+            // Snapshot Inspector settings and original markers before generating trials.
+            // Changes during a running session cannot change any scheduled trial.
+            sessionMoveSpeed = sphereController.MoveSpeed;
+            sessionFixedMovementTime = useFixedMovementTime;
+            sessionMovementTimeSec = fixedMovementTimeSec;
+            sessionDhitMarginSec = dhitTimeMarginSec;
+            sessionEffectiveSpeedRange = null;
+            sessionMinDhitMotionSec = 0f;
+            sessionStartZOffsetRangeM = startZOffsetRangeM;
+            sessionMoveSpeedRangeMps = moveSpeedRangeMps;
+            initialStartPosition = sphereController.StartPoint.position;
+            initialEndPosition = sphereController.EndPoint.position;
             List<Trial> trials = CreateTrials();
             rows.Clear();
             DateTime now = DateTime.Now;
             sessionDate = now.ToString("yyyy-MM-dd HH:mm:ss zzz", Invariant);
-            ResultPath = CreateResultPath(now);
-            CsvResultPath = Path.ChangeExtension(ResultPath, ".csv");
-            csvSavedCount = excelSavedCount = 0;
-            // Preflight the durable raw-data journal before presenting a trial.
-            WriteCsvJournal(CsvResultPath, false, rows);
+            ResultPath = null;
+            CsvResultPath = null;
+            InProgressPath = null;
+            sessionJournalPaths.Clear(); // never delete journals of older/interrupted sessions
+            csvSavedCount = 0;
+            finalCsvPublished = false;
+            sessionTrialCount = trials.Count;
+            ResultPath = CreateResultPath();
+            CsvResultPath = ResultPath;
+            // The header is durably written OUTSIDE the completed-result folder
+            // before presenting any trial. No final CSV is created yet.
+            InProgressPath = CreateJournal(now, rows, "running");
+            Debug.Log("[PreExperiment] In-progress CSV journal: " + InProgressPath, this);
 
-            sessionMoveSpeed = sphereController.MoveSpeed;
             sessionRepeats = repeatCount;
             SetFinishVisible(false);
             sessionFinished = false;
@@ -302,8 +361,9 @@ public class PreExperimentalController : MonoBehaviour
             throw new InvalidOperationException("Stop manual playback before starting.");
         if (sphereController.StartPoint == null || sphereController.EndPoint == null || sphereController.StereoCamera == null)
             throw new InvalidOperationException("Assign the sphere trajectory markers and camera.");
-        if (repeatCount < 1 || sphereController.MoveSpeed <= 0f || Time.timeScale != 1f)
-            throw new InvalidOperationException("Repeat Count and Move Speed must be positive; Time Scale must be 1.");
+        if (repeatCount < 1 || !Finite(sphereController.MoveSpeed) || sphereController.MoveSpeed <= 0f || Time.timeScale != 1f)
+            throw new InvalidOperationException("Repeat Count and Move Speed must be finite and positive; Time Scale must be 1.");
+        ValidateRandomizationSettings();
         if (panelsToHide != null)
             foreach (GameObject panel in panelsToHide)
                 if (panel != null && (transform.IsChildOf(panel.transform) ||
@@ -324,6 +384,115 @@ public class PreExperimentalController : MonoBehaviour
             throw new InvalidOperationException("Enter participant ID and age (1–120).");
     }
 
+    private void ValidateRandomizationSettings()
+    {
+        // OFF is the untouched constant-speed/original-start mode. Ignore
+        // even invalid randomization settings when the switch is OFF.
+        if (!useFixedMovementTime) return;
+        if (!Finite(fixedMovementTimeSec) || fixedMovementTimeSec < 0.001f ||
+            !Finite(dhitTimeMarginSec) || dhitTimeMarginSec < 0f)
+            throw new InvalidOperationException("Fixed Movement Time Sec must be positive; DHIT Time Margin Sec must be finite and non-negative.");
+        if (!Finite(startZOffsetRangeM.x) || !Finite(startZOffsetRangeM.y) ||
+            startZOffsetRangeM.x >= startZOffsetRangeM.y)
+            throw new InvalidOperationException("Start Z Offset Range M: X (minimum) must be finite and < Y (maximum).");
+        if (!Finite(moveSpeedRangeMps.x) || !Finite(moveSpeedRangeMps.y) ||
+            moveSpeedRangeMps.x < 0.001f || moveSpeedRangeMps.x >= moveSpeedRangeMps.y)
+            throw new InvalidOperationException("Move Speed Range Mps: require 0.001 <= X (minimum) < Y (maximum), both finite.");
+    }
+
+    private static float DrawUniform(System.Random random, Vector2 range) =>
+        (float)((double)range.x + ((double)range.y - range.x) * random.NextDouble());
+
+    private void ValidateTrialMotion(string fileName, bool away, Vector3 start, Vector3 end, float speed)
+    {
+        float startDepth = sphereController.CameraDepth(start);
+        float endDepth = sphereController.CameraDepth(end);
+        float distance = Vector3.Distance(start, end);
+        if (!ValidVector(start) || !ValidVector(end) || !Finite(startDepth) || !Finite(endDepth) ||
+            startDepth <= 0f || endDepth <= 0f ||
+            (away ? endDepth <= startDepth : endDepth >= startDepth) ||
+            !Finite(distance) || distance <= 0.000001f || !Finite(speed) || speed <= 0f ||
+            !Finite(distance / speed))
+            throw new InvalidDataException(
+                $"Invalid motion for {fileName}: start Z={start.z:F4}, end Z={end.z:F4}, speed={speed:F4} m/s. " +
+                "Check the Start Z Offset Range, Move Speed Range and camera-space motion direction.");
+    }
+
+    // Returns the speed interval attainable by varying start Z across the
+    // monotonic part of one trajectory. The intersection across all stimuli
+    // is sampled, so positive/negative endpoints never get distinct priors.
+    private Vector2 FixedTimeFeasibleSpeedRange(TrialTemplate template)
+    {
+        Vector3 a = template.data.startPosition, b = a, end = template.data.endPosition;
+        a.z += sessionStartZOffsetRangeM.x;
+        b.z += sessionStartZOffsetRangeM.y;
+        // The inverse for z must have one unambiguous branch.
+        if (((double)a.z - end.z) * ((double)b.z - end.z) <= 0.0)
+            throw new InvalidDataException("Start Z range crosses the endpoint in " + template.fileName +
+                ". Narrow Start Z Offset Range M.");
+        float va = Vector3.Distance(a, end) / sessionMovementTimeSec;
+        float vb = Vector3.Distance(b, end) / sessionMovementTimeSec;
+        ValidateTrialMotion(template.fileName, template.away, a, end, va);
+        ValidateTrialMotion(template.fileName, template.away, b, end, vb);
+        return new Vector2(Mathf.Min(va, vb), Mathf.Max(va, vb));
+    }
+
+    private Vector2 GetCommonFixedTimeSpeedRange(List<TrialTemplate> templates)
+    {
+        float low = sessionMoveSpeedRangeMps.x;
+        float high = sessionMoveSpeedRangeMps.y;
+        foreach (TrialTemplate template in templates)
+        {
+            Vector2 bounds = FixedTimeFeasibleSpeedRange(template);
+            low = Mathf.Max(low, bounds.x);
+            high = Mathf.Min(high, bounds.y);
+        }
+        if (!Finite(low) || !Finite(high) || high - low <= 0.00001f)
+            throw new InvalidOperationException(
+                $"No nonzero common speed interval for ALL stimuli at {sessionMovementTimeSec:F3} s " +
+                $"(intersection {low:F4} to {high:F4} m/s). Widen the Start Z Offset / Move Speed range, " +
+                "or adjust Fixed Movement Time Sec.");
+        return new Vector2(low, high);
+    }
+
+    private Vector3 StartForFixedTimeSpeed(TrialTemplate template, float speed)
+    {
+        Vector3 start = template.data.startPosition, end = template.data.endPosition;
+        double distance = (double)speed * sessionMovementTimeSec;
+        double dx = (double)start.x - end.x, dy = (double)start.y - end.y;
+        double zSquared = distance * distance - dx * dx - dy * dy;
+        if (zSquared < 0.0 || double.IsNaN(zSquared) || double.IsInfinity(zSquared))
+            throw new InvalidDataException("Invalid fixed-time distance for " + template.fileName);
+        // Use the validated range's side, not the nominal marker if
+        // the operator specified an asymmetric offset range.
+        float minimumStartZ = template.data.startPosition.z + sessionStartZOffsetRangeM.x;
+        start.z = (float)(end.z + Math.Sign((double)minimumStartZ - end.z) * Math.Sqrt(zSquared));
+        float offset = start.z - template.data.startPosition.z;
+        // Only guard float rounding, not clipping or per-stimulus resampling.
+        if (offset < sessionStartZOffsetRangeM.x - 0.0001f ||
+            offset > sessionStartZOffsetRangeM.y + 0.0001f)
+            throw new InvalidDataException("Computed fixed-time start outside the configured range: " + template.fileName);
+        return start;
+    }
+
+    private void GetDhitTiming(bool away, float initialShift, string label,
+        out float targetShift, out float requiredSeconds)
+    {
+        if (!dhitController.TryGetTrialTargetTiming(away, initialShift,
+            out targetShift, out requiredSeconds, out string reason))
+            throw new InvalidOperationException("Cannot validate Dynamic ZDP for " + label + ": " + reason);
+    }
+
+    private void RequireDhitTime(float requiredSeconds, string label)
+    {
+        float minimum = requiredSeconds + sessionDhitMarginSec;
+        if (!Finite(minimum) || sessionMovementTimeSec < minimum)
+            throw new InvalidOperationException(
+                $"Fixed Movement Time Sec ({sessionMovementTimeSec:F3} s) is too short for {label}. " +
+                $"DHIT needs {requiredSeconds:F3} s + {sessionDhitMarginSec:F3} s margin = {minimum:F3} s. " +
+                "Increase Fixed Movement Time Sec. This trial cannot be accepted.");
+    }
+
     private List<Trial> CreateTrials()
     {
         TextAsset[] assets = packedStimulusJsons == null
@@ -331,6 +500,10 @@ public class PreExperimentalController : MonoBehaviour
         if (assets.Length == 0) throw new InvalidOperationException("No packed stimulus JSONs. Assign the stimulus folder in the Inspector and rebuild.");
         var blocks = new List<Trial>[] { new List<Trial>(), new List<Trial>(), new List<Trial>(), new List<Trial>() };
         var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var templates = new List<TrialTemplate>();
+        seed = BitConverter.ToInt32(Guid.NewGuid().ToByteArray(), 0) & int.MaxValue;
+        // Separate stream keeps motion draws independent of block/trial shuffling.
+        var speedRandom = new System.Random(seed ^ 0x2F7916C3);
         // Stable pre-shuffle order makes the automatically recorded seed meaningful.
         foreach (TextAsset asset in assets.OrderBy(a => a.name, StringComparer.Ordinal))
         {
@@ -344,10 +517,8 @@ public class PreExperimentalController : MonoBehaviour
             bool approach = angular ? data.direction == "Far_To_Near" : fileName.StartsWith("Far_To_Near_", StringComparison.OrdinalIgnoreCase);
             if (!away && !approach)
                 throw new InvalidDataException("Expected Near_To_Far or Far_To_Near: " + fileName);
-            float startDepth = sphereController.CameraDepth(data.startPosition);
-            float endDepth = sphereController.CameraDepth(data.endPosition);
-            if ((away && endDepth <= startDepth) || (approach && endDepth >= startDepth))
-                throw new InvalidDataException("Motion direction and camera-space depths disagree: " + fileName);
+            if (!sessionFixedMovementTime)
+                ValidateTrialMotion(fileName, away, data.startPosition, data.endPosition, sessionMoveSpeed);
             double? legacyOffsetCm = null;
             if (angular)
             {
@@ -360,18 +531,79 @@ public class PreExperimentalController : MonoBehaviour
                     throw new InvalidDataException("Expected signed nonzero offset for legacy JSON: " + fileName);
                 legacyOffsetCm = cm;
             }
+            templates.Add(new TrialTemplate { fileName = fileName, data = data, away = away,
+                legacyOffsetCm = legacyOffsetCm });
+        }
+        if (sessionFixedMovementTime)
+        {
+            // Validate DHIT before creating any files or presenting any trial.
+            float maxRequired = 0f;
+            string limitingStimulus = "Dynamic ZDP";
+            foreach (TrialTemplate template in templates)
+            {
+                GetDhitTiming(template.away, template.data.staticBaseShiftPx ?? baseShift,
+                    template.fileName, out _, out float required);
+                if (required > maxRequired)
+                {
+                    maxRequired = required;
+                    limitingStimulus = template.fileName;
+                }
+            }
+            RequireDhitTime(maxRequired, limitingStimulus);
+            sessionMinDhitMotionSec = maxRequired + sessionDhitMarginSec;
+            sessionEffectiveSpeedRange = GetCommonFixedTimeSpeedRange(templates);
+        }
+
+        // In the fixed-time mode match speed for opposite signs of each
+        // magnitude and direction (as well as Static/Dynamic below).
+        var pairedSpeeds = new Dictionary<string, float>();
+        foreach (TrialTemplate template in templates)
+        {
+            string fileName = template.fileName;
+            var data = template.data;
+            bool away = template.away;
             int firstBlock = away ? 0 : 2;
             for (int rep = 1; rep <= repeatCount; rep++)
             {
-                blocks[firstBlock].Add(new Trial { fileName = fileName, data = data, legacyOffsetCm = legacyOffsetCm,
+                Vector3 trialStart = data.startPosition;
+                float trialSpeed;
+                if (sessionFixedMovementTime)
+                {
+                    string pairKey = (away ? "Away|" : "Approach|") +
+                        (data.targetStaticDisparityDeg.HasValue ? "Deg|" : "Cm|") +
+                        Math.Abs(data.targetStaticDisparityDeg ?? template.legacyOffsetCm.Value).ToString("R", Invariant) +
+                        "|" + rep.ToString(Invariant);
+                    if (!pairedSpeeds.TryGetValue(pairKey, out trialSpeed))
+                    {
+                        trialSpeed = DrawUniform(speedRandom, sessionEffectiveSpeedRange.Value);
+                        pairedSpeeds.Add(pairKey, trialSpeed);
+                    }
+                    trialStart = StartForFixedTimeSpeed(template, trialSpeed);
+                    // Recalculate with the actual float world coordinates so
+                    // the logged speed matches the timed playback exactly.
+                    trialSpeed = Vector3.Distance(trialStart, data.endPosition) / sessionMovementTimeSec;
+                }
+                else
+                {
+                    // Original mode: nominal JSON/scene start and one fixed speed.
+                    // No independent randomization remains.
+                    trialSpeed = sessionMoveSpeed;
+                }
+                ValidateTrialMotion(fileName, away, trialStart, data.endPosition, trialSpeed);
+
+                // Yoke the same draw for Static and Dynamic within each JSON/repeat.
+                blocks[firstBlock].Add(new Trial { fileName = fileName, data = data, legacyOffsetCm = template.legacyOffsetCm,
+                    startPosition = trialStart, moveSpeed = trialSpeed,
+                    fixedDurationSeconds = sessionFixedMovementTime ? sessionMovementTimeSec : 0f,
                     dynamicCondition = false, repeat = rep, conditionBlock = firstBlock + 1 });
-                blocks[firstBlock + 1].Add(new Trial { fileName = fileName, data = data, legacyOffsetCm = legacyOffsetCm,
+                blocks[firstBlock + 1].Add(new Trial { fileName = fileName, data = data, legacyOffsetCm = template.legacyOffsetCm,
+                    startPosition = trialStart, moveSpeed = trialSpeed,
+                    fixedDurationSeconds = sessionFixedMovementTime ? sessionMovementTimeSec : 0f,
                     dynamicCondition = true, repeat = rep, conditionBlock = firstBlock + 2 });
             }
         }
         if (blocks.Any(b => b.Count == 0))
             throw new InvalidDataException("Both motion directions require at least one stimulus JSON.");
-        seed = BitConverter.ToInt32(Guid.NewGuid().ToByteArray(), 0) & int.MaxValue;
         var random = new System.Random(seed);
         var trials = new List<Trial>();
         // Shuffle the four conditions independently of the trials inside each block.
@@ -397,6 +629,15 @@ public class PreExperimentalController : MonoBehaviour
         Debug.Log("[PreExperiment] Block order (seed " + seed + "): " + string.Join(" | ", descriptions), this);
         Debug.Log("[PreExperiment] Packed JSONs (" + assets.Length + "): " +
             string.Join(", ", assets.Select(a => a.name + ".json").OrderBy(n => n, StringComparer.Ordinal)), this);
+        Debug.Log($"[PreExperiment] Fixed movement + randomization: {sessionFixedMovementTime}. " +
+            $"Scheduled movement time: {trials.Min(t => t.PlannedMovementSeconds):F3}–{trials.Max(t => t.PlannedMovementSeconds):F3} s.", this);
+        if (sessionFixedMovementTime)
+            Debug.Log($"[PreExperiment] Fixed movement: {sessionMovementTimeSec:F3} s; " +
+                $"DHIT minimum including margin: {sessionMinDhitMotionSec:F3} s. " +
+                $"Common speed range: {sessionEffectiveSpeedRange.Value.x:F4}–{sessionEffectiveSpeedRange.Value.y:F4} m/s.", this);
+        else
+            Debug.Log($"[PreExperiment] Original mode: nominal starting positions; constant speed {sessionMoveSpeed:F3} m/s. " +
+                "Verify Dynamic ZDP can reach its target in the shortest trial.", this);
         return trials;
     }
 
@@ -425,7 +666,7 @@ public class PreExperimentalController : MonoBehaviour
             if (!more) break;
             yield return current;
         }
-        FinishSession(true, "Finish — " + trials.Count + " trials saved.");
+        FinishSession(true, "Finish — " + trials.Count + " trials completed.");
     }
 
     private IEnumerator RunExperiment(List<Trial> trials)
@@ -439,6 +680,8 @@ public class PreExperimentalController : MonoBehaviour
                 $"Direction : {(trial.motionDirection == "Near_To_Far" ? "Near To Far (Away)" : "Far To Near (Approach)")}\n" +
                 $"HIT : {(trial.dynamicCondition ? "Dynamic" : "Static")}\n" +
                 (trial.data.referencePosition.HasValue ? $"Reference Z : {trial.data.referencePosition.Value.z:F3} m\n" : "") +
+                $"Start Z : {trial.startPosition.z:F3} m | Speed : {trial.moveSpeed:F3} m/s\n" +
+                $"Planned Motion : {trial.PlannedMovementSeconds:F3} s\n" +
                 $"Block Trial : {blockIndex} / {blockTotal}\n" +
                 $"Total Trial : {i + 1} / {trials.Count}";
             completedText = $"Completed : {i} / {trials.Count}";
@@ -452,8 +695,8 @@ public class PreExperimentalController : MonoBehaviour
                     trial.data.referencePosition.Value, trial.data.staticBaseShiftPx.Value);
             else
                 dhitController.SetBaseShiftPixels(trial.data.staticBaseShiftPx ?? baseShift);
-            sphereController.ConfigureTrajectory(trial.data.startPosition, trial.data.endPosition,
-                sessionMoveSpeed, sphereController.FadeDuration);
+            sphereController.ConfigureTrajectory(trial.startPosition, trial.data.endPosition,
+                trial.moveSpeed, sphereController.FadeDuration);
             if (!sphereController.PrepareForPlayback()) throw new InvalidOperationException("Cannot prepare " + trial.fileName);
             endpointReached = false;
             cancelled = false;
@@ -466,18 +709,40 @@ public class PreExperimentalController : MonoBehaviour
             if (preMotionDelay > 0f) yield return new WaitForSecondsRealtime(preMotionDelay);
             if (cancelled) throw new InvalidOperationException("Stimulus preparation was cancelled.");
 
+            trialDhitTargetShift = null;
+            trialDhitRequiredSeconds = null;
             dhitController.BeginTrial(trial.dynamicCondition);
             float initialShift = dhitController.CurrentShiftPixels;
-            if (!sphereController.StartPreparedPlayback()) throw new InvalidOperationException("Cannot start " + trial.fileName);
+            if (sessionFixedMovementTime && trial.dynamicCondition)
+            {
+                // Recheck against the actual starting shift and current pole
+                // geometry; never rely solely on the session preflight.
+                GetDhitTiming(trial.motionDirection == "Near_To_Far", initialShift, trial.fileName,
+                    out float target, out float required);
+                RequireDhitTime(required, trial.fileName);
+                trialDhitTargetShift = target;
+                trialDhitRequiredSeconds = required;
+            }
+            if (!sphereController.StartPreparedPlayback(trial.fixedDurationSeconds))
+                throw new InvalidOperationException("Cannot start " + trial.fileName);
             SetStatus("Playing");
-            float timeout = Time.realtimeSinceStartup + Vector3.Distance(trial.data.startPosition, trial.data.endPosition) / sessionMoveSpeed + 5f;
+            float timeout = Time.realtimeSinceStartup + trial.PlannedMovementSeconds + 5f;
             while (!endpointReached)
             {
                 if (cancelled || !sphereController.IsMoving || Time.realtimeSinceStartup > timeout)
                     throw new InvalidOperationException("Playback interrupted or timed out: " + trial.fileName);
                 yield return null;
             }
-            // OnEndpointReached freezes the HIT shift. Keep the sphere visible and motionless.
+            // OnEndpointReached freezes the HIT shift. Never silently collect
+            // a fixed-time Dynamic trial if the actual ZDP missed its target.
+            if (trialDhitTargetShift.HasValue &&
+                (!Finite(endpointShift) || Mathf.Abs(endpointShift - trialDhitTargetShift.Value) > DhitTargetTolerancePx))
+                throw new InvalidOperationException(
+                    $"Dynamic ZDP did not reach its target: {trial.fileName}, " +
+                    $"actual={endpointShift:F5} px, target={trialDhitTargetShift.Value:F5} px. " +
+                    "Increase movement time/margin or check DHIT geometry and shift application. " +
+                    "This trial is not saved as a valid response; previous responses are retained.");
+            // Keep the sphere visible and motionless for the existing hold.
             while (Time.realtimeSinceStartup - endpointTime < postMotionDelay) yield return null;
             fade = FadeTo(1f, fadeOutDuration);
             while (fade.MoveNext()) yield return fade.Current;
@@ -510,8 +775,7 @@ public class PreExperimentalController : MonoBehaviour
             float reactionTime = Time.realtimeSinceStartup - answerStart;
             SetStatus($"Trial {i + 1}/{trials.Count}: saving");
             AddResult(i + 1, trials.Count, trial, answer, device, reactionTime, initialShift);
-            // Append and flush the raw data after each response. Excel is only
-            // a snapshot; a locked XLSX must not interrupt the experiment.
+            // Append and flush outside the final result folder after every response.
             SaveResponseJournal();
             string correctAnswer = trial.CorrectAnswer;
             lastAnswerText = $"<b>Last Response - Trial {i + 1}</b>\n" +
@@ -523,15 +787,13 @@ public class PreExperimentalController : MonoBehaviour
                 $"Result : {(answer == correctAnswer ? "Correct" : "Incorrect")}\n" +
                 $"RT : {reactionTime:F3} s";
             completedText = $"Completed : {i + 1} / {trials.Count}";
-            SetStatus("Response saved");
+            SetStatus("Response saved to in-progress journal");
 
             // Rest after blocks 1–3 only. The fourth block ends with Finish.
             if (i + 1 < trials.Count && trials[i + 1].block != trial.block)
             {
-                // The completed block is already durable in the CSV journal.
-                // Export an Excel checkpoint before showing the rest screen.
-                // Any XLSX error is handled inside the export method.
-                TrySaveExcelSnapshot();
+                // The completed block is already durable in the journal.
+                // Do not produce any per-block result file.
                 IEnumerator rest = WaitForBlockResume(trial.block);
                 while (rest.MoveNext()) yield return rest.Current;
             }
@@ -544,8 +806,8 @@ public class PreExperimentalController : MonoBehaviour
         imageController.SetFadeAmount(1f);
         SetParticipantMessage("Rest", true);
         SetStatus($"Rest | Block {completedBlock}/4 complete | Enter / A / B / Start to continue" +
-            $"\nCSV saved: {csvSavedCount}/{rows.Count} | Excel exported: {excelSavedCount}/{rows.Count}" +
-            (excelSavedCount < rows.Count ? "\nExcel checkpoint incomplete — CSV saved; continuing is safe." : ""));
+            $"\nIn-progress journal: {csvSavedCount}/{sessionTrialCount} responses saved. " +
+            "Final CSV will be created only after all trials.");
 
         // Ignore only controls already down when rest begins, not every other
         // control. No extra blind frame after a button has been released.
@@ -630,7 +892,7 @@ public class PreExperimentalController : MonoBehaviour
     {
         if (!IsRunning) return;
         dhitController.EndTrial();
-        endpointShift = dhitController.CurrentShiftPixels;
+        endpointShift = imageController.shiftPixels;
         endpointTime = Time.realtimeSinceStartup;
         endpointReached = true;
     }
@@ -736,6 +998,21 @@ public class PreExperimentalController : MonoBehaviour
         IsResting = false;
         sessionFinished = true;
         experimentRoutine = null;
+        // Publish exactly one completed CSV before scene cleanup can fail.
+        // Never publish from an interruption/error path.
+        if (completed)
+        {
+            try
+            {
+                PublishCompletedCsv();
+            }
+            catch (Exception ex)
+            {
+                completed = false;
+                message = "Final CSV could not be published. In-progress journal retained. " + ex.Message;
+                Debug.LogException(ex, this);
+            }
+        }
         if (imageController != null) { imageController.ResetFade(); imageController.SetFadeAmount(1f); }
         if (sphereController != null)
         {
@@ -747,6 +1024,20 @@ public class PreExperimentalController : MonoBehaviour
                 catch (Exception ex) { Debug.LogWarning("Cannot restore previous reference: " + ex.Message, this); }
                 sphereController.BlockManualPlayback();
             }
+            // Randomization must not become the nominal configuration of a later session.
+            if (sessionFixedMovementTime)
+            {
+                try
+                {
+                    sphereController.ConfigureTrajectory(initialStartPosition, initialEndPosition,
+                        sessionMoveSpeed, sphereController.FadeDuration);
+                }
+                catch (Exception ex) { Debug.LogWarning("Cannot restore previous trajectory: " + ex.Message, this); }
+                // Require a new manual JSON load rather than replaying potentially stale geometry.
+                sphereController.BlockManualPlayback();
+            }
+            if (sessionFixedMovementTime)
+                sphereController.SetMoveSpeed(sessionMoveSpeed);
         }
         if (dhitController != null)
         {
@@ -756,7 +1047,6 @@ public class PreExperimentalController : MonoBehaviour
             dhitController.EndTrial();
         }
         UnlockManualControls();
-        if (rows.Count > 0 && excelSavedCount != rows.Count) TrySaveExcelSnapshot();
         if (completed) SetFinishVisible(true);
         else
         {
@@ -765,10 +1055,10 @@ public class PreExperimentalController : MonoBehaviour
                 progressText + "\n" + completedText, this);
         }
         SetStatus((completed ? "" : "Stopped — ") + message +
-            $"\nCSV: {csvSavedCount}/{rows.Count} responses saved" +
-            (string.IsNullOrEmpty(CsvResultPath) ? "" : "\n" + CsvResultPath) +
-            $"\nExcel: {excelSavedCount}/{rows.Count} responses exported" +
-            (excelSavedCount == 0 || string.IsNullOrEmpty(ResultPath) ? "" : "\n" + ResultPath));
+            $"\nResponses durably saved: {csvSavedCount}/{sessionTrialCount}" +
+            (finalCsvPublished ? "\nCompleted CSV: " + CsvResultPath :
+                "\nNo completed CSV created." +
+                (string.IsNullOrEmpty(InProgressPath) ? "" : "\nRecoverable in-progress CSV: " + InProgressPath)));
     }
 
     private void SetFinishVisible(bool visible) => SetParticipantMessage("Finish", visible);
@@ -795,7 +1085,7 @@ public class PreExperimentalController : MonoBehaviour
         Debug.Log("[PreExperimentalController] " + message, this);
     }
 
-    private string CreateResultPath(DateTime now)
+    private string CreateResultPath()
     {
         string configured = string.IsNullOrWhiteSpace(resultDirectoryPath)
             ? packedResultDirectoryPath : resultDirectoryPath;
@@ -810,17 +1100,87 @@ public class PreExperimentalController : MonoBehaviour
             directory = Path.GetFullPath(configured);
         }
         Directory.CreateDirectory(directory);
-        string name = $"Result_{SafeName(participantId)}_{age}_{SafeName(gender)}_{now:yyyyMMdd_HHmmss}";
-        string path = Path.Combine(directory, name + ".xlsx");
-        for (int n = 2; File.Exists(path) || File.Exists(Path.ChangeExtension(path, ".csv")); n++)
-            path = Path.Combine(directory, name + "_" + n + ".xlsx");
+        // Use the participant ID only: same ID cannot create multiple finished
+        // files merely because timestamp/age/gender differ. Never overwrite.
+        if (participantId.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 ||
+            participantId.Any(c => char.IsControl(c) || "<>:\"/\\|?*".IndexOf(c) >= 0) ||
+            participantId.EndsWith(".", StringComparison.Ordinal))
+            throw new InvalidOperationException("Participant ID contains characters invalid in a filename.");
+        string name = "Result_" + participantId + ".csv";
+        string path = Path.Combine(directory, name);
+        if (File.Exists(path) || Directory.Exists(path) ||
+            Directory.EnumerateFiles(directory).Any(f => string.Equals(Path.GetFileName(f), name, StringComparison.OrdinalIgnoreCase)))
+            throw new IOException("Completed CSV already exists for this participant ID. Use another ID or a different result folder; no data overwritten: " + path);
+
+        // Fail early if the destination is not writable. This creates no CSV.
+        string probe = Path.Combine(directory, ".volleyvr_" + Guid.NewGuid().ToString("N") + ".tmp");
+        using (var stream = new FileStream(probe, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            stream.Flush(true);
+        File.Delete(probe);
         return path;
     }
 
-    private static string SafeName(string value)
+    private static bool SameDirectory(string a, string b) =>
+        string.Equals(Path.GetFullPath(a).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+            Path.GetFullPath(b).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+            StringComparison.OrdinalIgnoreCase);
+
+    private string CreateJournal(DateTime now, IEnumerable<object[]> records, string stage)
     {
-        foreach (char c in Path.GetInvalidFileNameChars()) value = value.Replace(c, '_');
-        return value.Trim().TrimEnd('.');
+        Exception last = null;
+        string filename = $"Result_{participantId}_{now:yyyyMMdd_HHmmss}_{stage}_{Guid.NewGuid():N}.partial";
+        // persistentDataPath first, instead of a volatile OS cache; the latter
+        // is an emergency fallback if the durable location is unavailable.
+        foreach (string directory in new[] { InProgressDirectory,
+            Path.Combine(Application.temporaryCachePath, "PreExperiment_InProgress") }.Distinct())
+        {
+            if (SameDirectory(directory, Path.GetDirectoryName(ResultPath))) continue;
+            try
+            {
+                Directory.CreateDirectory(directory);
+                string path = Path.Combine(directory, filename);
+                WriteCsvJournal(path, false, records);
+                sessionJournalPaths.Add(path);
+                return path;
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+            {
+                last = ex;
+                Debug.LogWarning("[PreExperiment] In-progress journal write failed: " + ex.Message, this);
+            }
+        }
+        throw new IOException("Cannot create a recoverable in-progress journal outside the result folder.", last);
+    }
+
+    private void PublishCompletedCsv()
+    {
+        if (sessionTrialCount <= 0 || rows.Count != sessionTrialCount || csvSavedCount != sessionTrialCount)
+            throw new InvalidOperationException("Not all scheduled responses are durably saved; no final CSV created.");
+        if (string.IsNullOrEmpty(CsvResultPath))
+            throw new InvalidOperationException("Completed CSV path is unavailable.");
+        // Rebuild from all validated rows without relying on any potentially
+        // torn append. Stage on the same filesystem, then rename without
+        // overwriting so a partial .csv can never appear in the analysis folder.
+        string staged = Path.Combine(Path.GetDirectoryName(CsvResultPath),
+            ".volleyvr_" + Guid.NewGuid().ToString("N") + ".tmp");
+        try
+        {
+            WriteCsvJournal(staged, false, rows);
+            File.Move(staged, CsvResultPath);
+            finalCsvPublished = true;
+        }
+        finally
+        {
+            try { if (File.Exists(staged)) File.Delete(staged); }
+            catch (Exception ex) { Debug.LogWarning("[PreExperiment] Cannot clean temporary staging file: " + ex.Message, this); }
+        }
+        // Only after successful publication remove journals for THIS session.
+        // Other participants' interrupted-session data is never deleted.
+        foreach (string journal in sessionJournalPaths)
+            try { File.Delete(journal); }
+            catch (Exception ex) { Debug.LogWarning("[PreExperiment] Completed CSV saved; cannot remove journal " + journal + ": " + ex.Message, this); }
+        InProgressPath = null;
+        Debug.Log("[PreExperiment] Completed CSV: " + CsvResultPath, this);
     }
 
     private static readonly string[] ResultHeaders = {
@@ -833,47 +1193,31 @@ public class PreExperimentalController : MonoBehaviour
         "RelativeDisparity_px", "EndpointReferenceDisparity_deg", "EndpointComparisonDisparity_deg", "BaseShift_px",
         "StaticReferenceDisparity_deg", "StaticComparisonDisparity_deg", "ConditionBlockID",
         "ReferenceX_m", "ReferenceY_m", "ReferenceZ_m", "DirectionSpecificReference",
-        "StaticZdpMode"
+        "StaticZdpMode", "StartZRandomized", "SpeedRandomized",
+        "NominalStartZ_m", "StartZOffset_m", "NominalSpeed_m_s", "MovementDistance_m", "PlannedMovementTime_s",
+        "StartZOffsetMin_m", "StartZOffsetMax_m", "SpeedMin_m_s", "SpeedMax_m_s",
+        "FixedMovementTime", "RequestedMovementTime_s", "MovementTimeError_s",
+        "EffectiveSpeedMin_m_s", "EffectiveSpeedMax_m_s", "DhitTimeMargin_s", "SessionMinDhitMotion_s",
+        "DhitRequiredShiftTime_s", "DhitTargetShift_px", "DhitEndpointError_px", "DhitReachedTarget"
     };
 
-    // A CSV is the primary record. Each completed response is persisted
-    // independently, with an alternate full journal if the original is locked.
+    // Every response is persisted to a separate, CSV-format .partial
+    // file, never to the analysis folder. A recovery journal contains all
+    // completed rows if a prior append fails or is interrupted.
     private void SaveResponseJournal()
     {
         try
         {
-            WriteCsvJournal(CsvResultPath, true, new[] { rows[rows.Count - 1] });
+            WriteCsvJournal(InProgressPath, true, new[] { rows[rows.Count - 1] });
             csvSavedCount = rows.Count;
             return;
         }
         catch (Exception first) when (first is IOException || first is UnauthorizedAccessException)
         {
-            Debug.LogWarning("[PreExperiment] CSV append failed; recovering all responses: " + first, this);
-            string filename = Path.GetFileNameWithoutExtension(CsvResultPath) +
-                "_recovery_" + Guid.NewGuid().ToString("N").Substring(0, 8) + ".csv";
-            Exception last = first;
-            foreach (string directory in new[] { Path.GetDirectoryName(CsvResultPath),
-                Path.Combine(Application.persistentDataPath, "Results") }.Distinct())
-            {
-                try
-                {
-                    Directory.CreateDirectory(directory);
-                    string replacement = Path.Combine(directory, filename);
-                    WriteCsvJournal(replacement, false, rows);
-                    CsvResultPath = replacement;
-                    csvSavedCount = rows.Count;
-                    Debug.LogWarning("[PreExperiment] All responses recovered to: " + replacement, this);
-                    return;
-                }
-                catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
-                {
-                    last = ex;
-                    Debug.LogWarning("[PreExperiment] CSV recovery failed: " + ex, this);
-                }
-            }
-            // Stop only if the response cannot be made durable. The finish
-            // handler still attempts an Excel snapshot of every in-memory row.
-            throw new IOException("Cannot persist response CSV in either result directory.", last);
+            Debug.LogWarning("[PreExperiment] Journal append failed; recovering all responses: " + first, this);
+            InProgressPath = CreateJournal(DateTime.Now, rows, "recovery");
+            csvSavedCount = rows.Count;
+            Debug.LogWarning("[PreExperiment] All responses recovered to: " + InProgressPath, this);
         }
     }
 
@@ -909,27 +1253,6 @@ public class PreExperimentalController : MonoBehaviour
             value is IFormattable formattable
                 ? formattable.ToString(null, Invariant) : value.ToString();
         return "\"" + text.Replace("\"", "\"\"") + "\"";
-    }
-
-    private void TrySaveExcelSnapshot()
-    {
-        if (rows.Count == 0 || excelSavedCount == rows.Count) return;
-        try
-        {
-            string previousPath = ResultPath;
-            ResultPath = XlsxWriter.Write(ResultPath, ResultHeaders, rows);
-            excelSavedCount = rows.Count;
-            if (previousPath != ResultPath)
-                Debug.LogWarning("[PreExperiment] Original XLSX could not be replaced; saved to: " + ResultPath, this);
-            else Debug.Log("[PreExperiment] Excel snapshot saved: " + ResultPath, this);
-        }
-        catch (Exception ex)
-        {
-            // The CSV already contains each durable response. No spreadsheet
-            // export error should block a trial or a rest screen.
-            Debug.LogWarning("[PreExperiment] Excel snapshot failed. CSV journal: " +
-                CsvResultPath + "\n" + ex, this);
-        }
     }
 
     private static bool TryGetOffset(string fileName, out double cm)
@@ -968,11 +1291,11 @@ public class PreExperimentalController : MonoBehaviour
             }
             catch (Exception ex) { Debug.LogWarning("Endpoint angular logging: " + ex.Message, this); }
         }
-        Vector3 s = trial.data.startPosition, e = trial.data.endPosition;
+        Vector3 s = trial.startPosition, e = trial.data.endPosition;
         rows.Add(new object[] { participantId, age, gender, sessionDate, seed, sessionRepeats, total,
             trialNumber, trial.block, trial.motionDirection, trial.fileName, trial.dynamicCondition ? "Dynamic" : "Static", trial.repeat, offset,
             answer, answer == "Near" ? 1 : 0, correct, device, rt,
-            s.x, s.y, s.z, e.x, e.y, e.z, sessionMoveSpeed, sphereController.ActualMovementSeconds,
+            s.x, s.y, s.z, e.x, e.y, e.z, trial.moveSpeed, sphereController.ActualMovementSeconds,
             initialShift, endpointShift, fadeInDuration, preMotionDelay, postMotionDelay, fadeOutDuration,
             DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff zzz", Invariant),
             trial.data.targetStaticDisparityDeg, staticRelative, endpointRelative, relativePx, refAngle, compAngle,
@@ -981,7 +1304,26 @@ public class PreExperimentalController : MonoBehaviour
             trial.data.referencePosition.HasValue ? (object)trial.data.referencePosition.Value.y : null,
             trial.data.referencePosition.HasValue ? (object)trial.data.referencePosition.Value.z : null,
             trial.data.directionSpecificReference ? 1 : 0,
-            trial.data.targetStaticDisparityDeg.HasValue ? "Balanced" : "Legacy" });
+            trial.data.targetStaticDisparityDeg.HasValue ? "Balanced" : "Legacy",
+            sessionFixedMovementTime ? 1 : 0,
+            sessionFixedMovementTime ? 1 : 0,
+            trial.data.startPosition.z, s.z - trial.data.startPosition.z, sessionMoveSpeed,
+            trial.MovementDistance, trial.PlannedMovementSeconds,
+            sessionFixedMovementTime ? (object)sessionStartZOffsetRangeM.x : null,
+            sessionFixedMovementTime ? (object)sessionStartZOffsetRangeM.y : null,
+            sessionFixedMovementTime ? (object)sessionMoveSpeedRangeMps.x : null,
+            sessionFixedMovementTime ? (object)sessionMoveSpeedRangeMps.y : null,
+            sessionFixedMovementTime ? 1 : 0,
+            sessionFixedMovementTime ? (object)sessionMovementTimeSec : null,
+            sessionFixedMovementTime ? (object)(sphereController.ActualMovementSeconds - sessionMovementTimeSec) : null,
+            sessionEffectiveSpeedRange.HasValue ? (object)sessionEffectiveSpeedRange.Value.x : null,
+            sessionEffectiveSpeedRange.HasValue ? (object)sessionEffectiveSpeedRange.Value.y : null,
+            sessionFixedMovementTime ? (object)sessionDhitMarginSec : null,
+            sessionFixedMovementTime ? (object)sessionMinDhitMotionSec : null,
+            trialDhitRequiredSeconds, trialDhitTargetShift,
+            trialDhitTargetShift.HasValue ? (object)(endpointShift - trialDhitTargetShift.Value) : null,
+            trialDhitTargetShift.HasValue ? (object)(Finite(endpointShift) &&
+                Mathf.Abs(endpointShift - trialDhitTargetShift.Value) <= DhitTargetTolerancePx ? 1 : 0) : null });
     }
 
 #if UNITY_EDITOR
@@ -1023,195 +1365,6 @@ public class PreExperimentalController : MonoBehaviour
     }
 #endif
 
-    // ============================================================
-    // XLSX output (integrated; no additional script required)
-    // ============================================================
-    // Minimal, genuine Office Open XML workbook. No Excel installation or third-party package.
-    private static class XlsxWriter
-    {
-        private const string SheetNs = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
-        private const string RelNs = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
-        private const string PackageRelNs = "http://schemas.openxmlformats.org/package/2006/relationships";
-        private const string ContentNs = "http://schemas.openxmlformats.org/package/2006/content-types";
-        private static readonly CultureInfo Invariant = CultureInfo.InvariantCulture;
-
-        public static string Write(string path, string[] headers, IList<object[]> rows)
-        {
-            if (headers == null || headers.Length == 0 || headers.Length > 16384 || rows.Count >= 1048576)
-                throw new ArgumentException("Excel sheet dimensions are invalid.");
-            string temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
-            bool archiveComplete = false;
-            try
-            {
-                using (var file = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-                using (var zip = new ZipArchive(file, ZipArchiveMode.Create))
-                {
-                    WriteXml(zip, "[Content_Types].xml", x => {
-                        x.WriteStartElement("Types", ContentNs);
-                        x.WriteStartElement("Default", ContentNs);
-                        x.WriteAttributeString("Extension", "rels");
-                        x.WriteAttributeString("ContentType", "application/vnd.openxmlformats-package.relationships+xml");
-                        x.WriteEndElement();
-                        x.WriteStartElement("Default", ContentNs);
-                        x.WriteAttributeString("Extension", "xml");
-                        x.WriteAttributeString("ContentType", "application/xml");
-                        x.WriteEndElement();
-                        OverrideType(x, "/xl/workbook.xml", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml");
-                        OverrideType(x, "/xl/worksheets/sheet1.xml", "application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml");
-                        x.WriteEndElement();
-                    });
-                    WriteXml(zip, "_rels/.rels", x => {
-                        x.WriteStartElement("Relationships", PackageRelNs);
-                        Relationship(x, "rId1", RelNs + "/officeDocument", "xl/workbook.xml");
-                        x.WriteEndElement();
-                    });
-                    WriteXml(zip, "xl/workbook.xml", x => {
-                        x.WriteStartElement("workbook", SheetNs);
-                        x.WriteStartElement("bookViews", SheetNs);
-                        x.WriteStartElement("workbookView", SheetNs);
-                        x.WriteEndElement(); x.WriteEndElement();
-                        x.WriteStartElement("sheets", SheetNs);
-                        x.WriteStartElement("sheet", SheetNs);
-                        x.WriteAttributeString("name", "Trials");
-                        x.WriteAttributeString("sheetId", "1");
-                        x.WriteAttributeString("r", "id", RelNs, "rId1");
-                        x.WriteEndElement(); x.WriteEndElement(); x.WriteEndElement();
-                    });
-                    WriteXml(zip, "xl/_rels/workbook.xml.rels", x => {
-                        x.WriteStartElement("Relationships", PackageRelNs);
-                        Relationship(x, "rId1", RelNs + "/worksheet", "worksheets/sheet1.xml");
-                        x.WriteEndElement();
-                    });
-                    WriteXml(zip, "xl/worksheets/sheet1.xml", x => {
-                        x.WriteStartElement("worksheet", SheetNs);
-                        x.WriteStartElement("dimension", SheetNs);
-                        x.WriteAttributeString("ref", "A1:" + ColumnName(headers.Length - 1) + (rows.Count + 1).ToString(Invariant));
-                        x.WriteEndElement();
-                        // Freeze the header row for inspection in Excel.
-                        x.WriteStartElement("sheetViews", SheetNs);
-                        x.WriteStartElement("sheetView", SheetNs);
-                        x.WriteAttributeString("workbookViewId", "0");
-                        x.WriteStartElement("pane", SheetNs);
-                        x.WriteAttributeString("ySplit", "1");
-                        x.WriteAttributeString("topLeftCell", "A2");
-                        x.WriteAttributeString("activePane", "bottomLeft");
-                        x.WriteAttributeString("state", "frozen");
-                        x.WriteEndElement(); x.WriteEndElement(); x.WriteEndElement();
-                        x.WriteStartElement("sheetData", SheetNs);
-                        WriteRow(x, 1, headers);
-                        for (int i = 0; i < rows.Count; i++)
-                        {
-                            if (rows[i].Length != headers.Length) throw new InvalidDataException("Result row length mismatch.");
-                            WriteRow(x, i + 2, rows[i]);
-                        }
-                        x.WriteEndElement();
-                        x.WriteStartElement("autoFilter", SheetNs);
-                        x.WriteAttributeString("ref", "A1:" + ColumnName(headers.Length - 1) + (rows.Count + 1).ToString(Invariant));
-                        x.WriteEndElement();
-                        x.WriteEndElement();
-                    });
-                }
-                archiveComplete = true;
-                // Keep the last complete workbook until its replacement is ready.
-                if (File.Exists(path)) File.Replace(temp, path, null);
-                else File.Move(temp, path);
-                return path;
-            }
-            catch (Exception e)
-            {
-                // Sharing violations, including a workbook opened in Excel,
-                // must not discard a complete newly generated workbook.
-                if (archiveComplete && File.Exists(temp))
-                {
-                    string alternative = Path.Combine(Path.GetDirectoryName(path),
-                        Path.GetFileNameWithoutExtension(path) + "_recovery_" +
-                        Guid.NewGuid().ToString("N").Substring(0, 8) + ".xlsx");
-                    try
-                    {
-                        File.Move(temp, alternative);
-                        return alternative;
-                    }
-                    catch (IOException) { }
-                    catch (UnauthorizedAccessException) { }
-                }
-                if (!archiveComplete && File.Exists(temp))
-                {
-                    try { File.Delete(temp); } catch { }
-                }
-                // If the archive was complete but replacement failed, retain it as recovery data.
-                throw new IOException("Cannot save Excel result: " + path +
-                    (archiveComplete ? "\nRecovery workbook (rename .tmp to .xlsx): " + temp : ""), e);
-            }
-        }
-
-        private static void WriteXml(ZipArchive zip, string name, Action<XmlWriter> body)
-        {
-            ZipArchiveEntry entry = zip.CreateEntry(name, System.IO.Compression.CompressionLevel.Optimal);
-            using (Stream stream = entry.Open())
-            using (XmlWriter x = XmlWriter.Create(stream, new XmlWriterSettings { Encoding = new UTF8Encoding(false), CloseOutput = false }))
-            {
-                x.WriteStartDocument();
-                body(x);
-                x.WriteEndDocument();
-            }
-        }
-
-        private static void OverrideType(XmlWriter x, string part, string type)
-        {
-            x.WriteStartElement("Override", ContentNs);
-            x.WriteAttributeString("PartName", part);
-            x.WriteAttributeString("ContentType", type);
-            x.WriteEndElement();
-        }
-
-        private static void Relationship(XmlWriter x, string id, string type, string target)
-        {
-            x.WriteStartElement("Relationship", PackageRelNs);
-            x.WriteAttributeString("Id", id);
-            x.WriteAttributeString("Type", type);
-            x.WriteAttributeString("Target", target);
-            x.WriteEndElement();
-        }
-
-        private static void WriteRow(XmlWriter x, int number, IList<object> values)
-        {
-            x.WriteStartElement("row", SheetNs);
-            x.WriteAttributeString("r", number.ToString(Invariant));
-            for (int i = 0; i < values.Count; i++)
-            {
-                object value = values[i];
-                if (value == null) continue;
-                if (value is double d && (double.IsNaN(d) || double.IsInfinity(d))) continue;
-                if (value is float f && (float.IsNaN(f) || float.IsInfinity(f))) continue;
-                x.WriteStartElement("c", SheetNs);
-                x.WriteAttributeString("r", ColumnName(i) + number.ToString(Invariant));
-                if (value is int || value is long || value is float || value is double || value is decimal)
-                {
-                    x.WriteAttributeString("t", "n");
-                    x.WriteElementString("v", SheetNs, Convert.ToString(value, Invariant));
-                }
-                else
-                {
-                    x.WriteAttributeString("t", "inlineStr");
-                    x.WriteStartElement("is", SheetNs);
-                    x.WriteStartElement("t", SheetNs);
-                    x.WriteAttributeString("xml", "space", "http://www.w3.org/XML/1998/namespace", "preserve");
-                    x.WriteString(Convert.ToString(value, Invariant));
-                    x.WriteEndElement(); x.WriteEndElement();
-                }
-                x.WriteEndElement();
-            }
-            x.WriteEndElement();
-        }
-
-        private static string ColumnName(int zeroBased)
-        {
-            string result = "";
-            int n = zeroBased + 1;
-            while (n > 0) { n--; result = (char)('A' + n % 26) + result; n /= 26; }
-            return result;
-        }
-    }
 }
 
 #if UNITY_EDITOR
@@ -1229,7 +1382,7 @@ public class PreExperimentalControllerEditor : UnityEditor.Editor
             // and at experiment start. Running sessions keep their selected mode.
             controller.ApplyReferenceModeForPreview();
             if (controller.IsRunning)
-                UnityEditor.EditorGUILayout.HelpBox("Experiment Mode changes apply to the next session.",
+                UnityEditor.EditorGUILayout.HelpBox("Experiment Mode and Fixed Movement Duration changes apply to the next session.",
                     UnityEditor.MessageType.Info);
         }
         var resultPath = serializedObject.FindProperty("resultDirectoryPath");
@@ -1250,7 +1403,8 @@ public class PreExperimentalControllerEditor : UnityEditor.Editor
             string chosen = serializedObject.FindProperty("resultDirectoryPath").stringValue;
             if (string.IsNullOrWhiteSpace(chosen)) chosen = serializedObject.FindProperty("packedResultDirectoryPath").stringValue;
             if (string.IsNullOrWhiteSpace(chosen)) chosen = Path.Combine(Application.persistentDataPath, "Results");
-            UnityEditor.EditorGUILayout.LabelField("Resolved Result Folder", chosen, UnityEditor.EditorStyles.wordWrappedLabel);
+            UnityEditor.EditorGUILayout.LabelField("Completed CSV Folder", chosen, UnityEditor.EditorStyles.wordWrappedLabel);
+            UnityEditor.EditorGUILayout.LabelField("In-progress Journal Folder", PreExperimentalController.InProgressDirectory, UnityEditor.EditorStyles.wordWrappedLabel);
         }
         catch (Exception e) { UnityEditor.EditorGUILayout.HelpBox(e.Message, UnityEditor.MessageType.Error); }
         try

@@ -49284,9 +49284,14 @@ MonoBehaviour:
   - {fileID: 4900000, guid: a8107fd15fd257443907f88329c4697a, type: 3}
   - {fileID: 4900000, guid: 4d8f5a76533b2a645b0ea1a569942907, type: 3}
   repeatCount: 3
+  useFixedMovementTime: 0
+  fixedMovementTimeSec: 1.7
+  startZOffsetRangeM: {x: -1, y: 1}
+  moveSpeedRangeMps: {x: 3.8, y: 4.2}
+  dhitTimeMarginSec: 0.2
   resultDirectoryPath: 
   resultDirectory: {fileID: 102900000, guid: 0e92bd94b1c3a6b49ae83d96805b89e0, type: 3}
-  packedResultDirectoryPath: C:\Users\admin\Desktop\VolleyVR\Assets\PreExperiment\Result2
+  packedResultDirectoryPath: C:\Users\Admin\Desktop\Laboratory\VolleyVR\Assets\PreExperiment\Result2
   fadeInDuration: 0.2
   preMotionDelay: 0.5
   postMotionDelay: 0.1
