@@ -49257,41 +49257,41 @@ MonoBehaviour:
   imageController: {fileID: 2016694088}
   manualStimulusController: {fileID: 1834423720}
   useDirectionSpecificReferenceZ: 1
-  stimulusFolder: {fileID: 102900000, guid: d8c7ca7f835056e47b0512f9524f1279, type: 3}
+  stimulusFolder: {fileID: 102900000, guid: 8f9421846f788e042a29058f855e1c4d, type: 3}
   packedStimulusJsons:
-  - {fileID: 4900000, guid: 26cd88973cfae98469c14fb67f5ba81c, type: 3}
-  - {fileID: 4900000, guid: dfcbc4adc4de967449c166ce486a310b, type: 3}
-  - {fileID: 4900000, guid: 7ccf09465469e0d4a9115c1f0a536937, type: 3}
-  - {fileID: 4900000, guid: fe2b116ca56949c419f11a3004407e7e, type: 3}
-  - {fileID: 4900000, guid: f6b89be36e35d1b4da7192fd963e6ceb, type: 3}
-  - {fileID: 4900000, guid: ef58d3157617eb648a18c2f1c9804e65, type: 3}
-  - {fileID: 4900000, guid: b8a94619b03119044a04fc81b6744cae, type: 3}
-  - {fileID: 4900000, guid: 3c5e4ce5088894942b09df1ec50bea02, type: 3}
-  - {fileID: 4900000, guid: 968821f99df0bda41be233014b0e6ab5, type: 3}
-  - {fileID: 4900000, guid: 99fb2a36442ced34891cebdf2867156f, type: 3}
-  - {fileID: 4900000, guid: 7f537582813189646b28224dd15ebf68, type: 3}
-  - {fileID: 4900000, guid: 450ed2b94fee57b4da86962cb14695b6, type: 3}
-  - {fileID: 4900000, guid: 503f13319e14a51419ae492248f41151, type: 3}
-  - {fileID: 4900000, guid: 7803bce905d3fe04794e622876b6f64c, type: 3}
-  - {fileID: 4900000, guid: 054bd330da6b49d40946c0edc0c8f3c0, type: 3}
-  - {fileID: 4900000, guid: 8b674bba0e8eda04ea8ce038dd806920, type: 3}
-  - {fileID: 4900000, guid: 6402e38f579ef374ba5d53f1049f6aa4, type: 3}
-  - {fileID: 4900000, guid: b75bcf1fbda4ea54ab78467f5ad700f0, type: 3}
-  - {fileID: 4900000, guid: a811113b0c0f54e4f99422b4e3ff454e, type: 3}
-  - {fileID: 4900000, guid: 1d459a5cca50aca499509a2052a0aaca, type: 3}
-  - {fileID: 4900000, guid: 5b58e98bba9d72245842611184202fc2, type: 3}
-  - {fileID: 4900000, guid: c50bdc456eb83e641b7443280de6519d, type: 3}
-  - {fileID: 4900000, guid: a8107fd15fd257443907f88329c4697a, type: 3}
-  - {fileID: 4900000, guid: 4d8f5a76533b2a645b0ea1a569942907, type: 3}
+  - {fileID: 4900000, guid: 1ee94cb4b89c46545a00bb70f5f26421, type: 3}
+  - {fileID: 4900000, guid: ff334715c551b0e46b8b3e66ef28314e, type: 3}
+  - {fileID: 4900000, guid: feff2a4a869953e48be9a4e0cde84ed3, type: 3}
+  - {fileID: 4900000, guid: 72c33778e1144c140a96aa0c24e03315, type: 3}
+  - {fileID: 4900000, guid: efa9c9ed52c97014384ad35d3c144ee7, type: 3}
+  - {fileID: 4900000, guid: d88b5b4fb70caa14c947fc00dca014e1, type: 3}
+  - {fileID: 4900000, guid: 3ac786421b9bfe941a8ed13d2822683d, type: 3}
+  - {fileID: 4900000, guid: 5eb94bcf677743f4ab0805df4b9170b6, type: 3}
+  - {fileID: 4900000, guid: fdc2de97fe3874b4daf9f2b2f0f0eef0, type: 3}
+  - {fileID: 4900000, guid: e639253d625c2234bb73b189d5981aed, type: 3}
+  - {fileID: 4900000, guid: 5526e8d63c6997340b6a0d9ed8c1502f, type: 3}
+  - {fileID: 4900000, guid: bf901ba8300660142999fada576ef170, type: 3}
+  - {fileID: 4900000, guid: 5b278befa2e20ed44a2553e40fc9c43c, type: 3}
+  - {fileID: 4900000, guid: 7247b70a21eaab5478cdd9e22f3889fd, type: 3}
+  - {fileID: 4900000, guid: d8e77715938e14543967d523be5309c4, type: 3}
+  - {fileID: 4900000, guid: a2a9caed6cb33624ba7175ece2d75385, type: 3}
+  - {fileID: 4900000, guid: 5cc378e728bf63242893babcd32f1efa, type: 3}
+  - {fileID: 4900000, guid: 711cb35f77d89bf4895a7b840f769d6f, type: 3}
+  - {fileID: 4900000, guid: cee47e3a2dd4b354cb0381a80613eb38, type: 3}
+  - {fileID: 4900000, guid: f5459862b8633b944b082879157edec3, type: 3}
+  - {fileID: 4900000, guid: 71211674cf978f14b900b7976ba1c5c3, type: 3}
+  - {fileID: 4900000, guid: 7e8aca6b345084347812e4bb5627576c, type: 3}
+  - {fileID: 4900000, guid: 690938e384527a645afc8e05792cc3a1, type: 3}
+  - {fileID: 4900000, guid: 9229e7fb03a62f14d85fc6acf34bc969, type: 3}
   repeatCount: 3
-  useFixedMovementTime: 0
+  useFixedMovementTime: 1
   fixedMovementTimeSec: 1.7
   startZOffsetRangeM: {x: -1, y: 1}
   moveSpeedRangeMps: {x: 3.8, y: 4.2}
   dhitTimeMarginSec: 0.2
   resultDirectoryPath: 
-  resultDirectory: {fileID: 102900000, guid: 0e92bd94b1c3a6b49ae83d96805b89e0, type: 3}
-  packedResultDirectoryPath: C:\Users\Admin\Desktop\Laboratory\VolleyVR\Assets\PreExperiment\Result2
+  resultDirectory: {fileID: 102900000, guid: d6ac637a78d23f244a52cf3cdd180f12, type: 3}
+  packedResultDirectoryPath: C:\Users\admin\Desktop\VolleyVR\Assets\PreExperiment\Result3
   fadeInDuration: 0.2
   preMotionDelay: 0.5
   postMotionDelay: 0.1
